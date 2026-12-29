@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "radpy"
+version = "0.1.0"
+description = "A modular radiative transfer toolkit"
+requires-python = ">=3.14"
+dependencies = [
+    "torch",
+    "numpy",
+    "h5py",
+]
+
+[project.optional-dependencies]
+test = ["pytest", "matplotlib"]
+
+[project.scripts]
+radpy-build = "radpy.kokkos.Build:Main"
+
+[tool.setuptools.packages.find]
+include = ["radpy*"]
+
+[tool.setuptools.package-data]
+radpy = ["atomic/*.npz", "emission/*.csv",
+         "kokkos/CMakeLists.txt", "kokkos/build.sh",
+         "kokkos/include/*.h", "kokkos/src/*/*.cpp", "kokkos/src/*/*.hpp",
+         "kokkos/lib/*.so"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-ra"
+markers = [
+    "slow: a run that takes minutes",
+    "reference: a long run of an SN Ia example, against the reference spectra or LTE",
+]
