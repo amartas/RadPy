@@ -4,6 +4,14 @@ import torch as tch
 # The default data type of all floating-point fields
 DTYPE = tch.float64
 
+_REPOSITORY_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Path of the atomic database that the tests use.  The environment variable
+# RADPY_ATOMIC_DATA sets it.  Without the variable, it is the database in the
+# repository
+ATOMIC_DATA_PATH = os.environ.get("RADPY_ATOMIC_DATA") or os.path.join(
+    _REPOSITORY_DIR, "examples", "atomic_data", "atomic_cmfgen.h5")
+
 def _InitialDevice():
     name = os.environ.get("RADPY_DEVICE")
     if name:

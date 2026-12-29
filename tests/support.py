@@ -1,7 +1,7 @@
 import os
 import pytest
 import torch as tch
-from radpy import kokkos
+from radpy import kokkos, settings
 
 needs_cuda = pytest.mark.skipif(not tch.cuda.is_available(),
                                 reason="This test needs a CUDA device.")
@@ -18,15 +18,15 @@ def OutputPath(name):
 
 def AtomicDataPath():
     """
-    Path of the atomic database for the tests, or None.  The environment
-    variable RADPY_ATOMIC_DATA gives the file.
+    Path of the atomic database for the tests, or None when the file does not
+    exist.  The setting radpy.settings.ATOMIC_DATA_PATH gives the file.
     """
-    path = os.environ.get("RADPY_ATOMIC_DATA")
-    return path if path and os.path.isfile(path) else None
+    path = settings.ATOMIC_DATA_PATH
+    return path if os.path.isfile(path) else None
 
 needs_atomic_data = pytest.mark.skipif(
     AtomicDataPath() is None,
-    reason="This test needs an atomic database (set RADPY_ATOMIC_DATA).")
+    reason=f"This test needs the atomic database {settings.ATOMIC_DATA_PATH}.")
 
 def PureHydrogenMesh(density, T_gas, n_cells=4, n_bins=400, flow="static", t=None):
     """

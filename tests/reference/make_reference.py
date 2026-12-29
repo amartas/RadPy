@@ -1,3 +1,10 @@
+"""
+Write the reference spectra of the Type Ia supernova tests.
+
+Each reference is a run of the example with more packets than a test run.
+Write the references again only after a change that is intended to change the
+spectra.
+"""
 import argparse
 import datetime
 import json
@@ -6,6 +13,7 @@ import time
 import h5py
 import numpy as np
 import torch as tch
+from radpy import settings
 from tests.support import AtomicDataPath
 from tests.reference import support
 
@@ -55,7 +63,7 @@ def Main():
     if unknown_names:
         parser.error(f"unknown references: {sorted(unknown_names)}")
     if AtomicDataPath() is None:
-        parser.error("set RADPY_ATOMIC_DATA to the path of the atomic database")
+        parser.error(f"the atomic database {settings.ATOMIC_DATA_PATH} does not exist")
     for name in arguments.names or support.REFERENCE_OPTIONS:
         MakeReference(name, arguments.packet_factor)
 
