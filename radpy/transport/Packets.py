@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 import torch as tch
-from ... import settings as stg
+from .. import settings as stg
 
 @dataclass(frozen=True)
 class PacketFieldSpec:
@@ -23,8 +23,8 @@ class PacketFieldSpec:
     fill: float = 0.0
     description: str = ""
 
-# The fields that the IMC kernel reads and writes.  The sequence and the data
-# types are those of the ImcPackets structure of radpy_imc.h
+# The fields that the packet kernels read and write.  The sequence and the
+# data types are those of the TransportPackets structure of radpy_packets.h
 STANDARD_FIELDS = (
     PacketFieldSpec("X", tch.float64, (3,), description="position in the lab frame [cm]"),
     PacketFieldSpec("D", tch.float64, (3,), description="unit direction in the lab frame"),
@@ -44,11 +44,21 @@ STANDARD_FIELDS = (
 
 # Field of the line resonances.  The IMC operator adds it through the packet
 # field maker when it uses line resonances.  The kernel reads and writes the
-# field, and it is the last field of the ImcPackets structure
+# field, and it is an optional field of the TransportPackets structure
 RESONANCE_LINE = PacketFieldSpec(
     "resonance_line", tch.int32, fill=-1,
     description="index of the line of the resonance that the packet crossed last, or "
                 "that emitted the packet, -1 for none")
+
+# Mark of a packet that entered a region of the mesh that a different method
+# moves, and that waits for the operator of that region.  An operator that
+# uses two transport methods in one step adds the field.  The kernels read
+# and write the field, and it is an optional field of the TransportPackets
+# structure
+DIFFUSION_PENDING = PacketFieldSpec(
+    "diffusion_pending", tch.bool,
+    description="True for a packet that entered the diffusion region and waits for "
+                "the diffusion operator")
 
 class Packets:
     """
@@ -281,13 +291,29 @@ class PacketPool:
         return CatPackets(list(self.shards), device=device or self.storage_devices[0])
 
     def RefreshTime(self, dt):
-        """Give each packet in the mesh the time budget of a new time step."""
+        """
+        Give each packet in the mesh the time budget of a new time step.  No
+        packet waits for an operator at the start of a step, so the function
+        also sets the mark diffusion_pending to False.
+        """
         for shard in self.shards:
             if shard.n == 0:
                 continue
             in_mesh = (shard.idx >= 0) & tch.isnan(shard.t_escape)
             shard.t_remaining = tch.where(in_mesh, tch.full_like(shard.t_remaining, float(dt)),
                                           shard.t_remaining)
+        self.ClearPending()
+
+    def PendingCount(self):
+        """Number of the packets with the mark diffusion_pending."""
+        return sum(int(shard.fields[DIFFUSION_PENDING.name].sum()) for shard in self.shards
+                   if shard.n > 0 and DIFFUSION_PENDING.name in shard.fields)
+
+    def ClearPending(self):
+        """Set the mark diffusion_pending of each packet to False."""
+        for shard in self.shards:
+            if shard.n > 0 and DIFFUSION_PENDING.name in shard.fields:
+                shard.fields[DIFFUSION_PENDING.name].fill_(False)
 
     def Bytes(self):
         return sum(shard.Bytes() for shard in self.shards)

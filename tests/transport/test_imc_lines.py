@@ -5,8 +5,8 @@ import torch as tch
 import radpy as rp
 from radpy import constants as cst
 from radpy import fields
-from radpy.transport.IMC import (Kernel, Packets, CatPackets, EmissionTable, SelectionIndex,
-                                 RESONANCE_LINE, tracking)
+from radpy.transport import Packets, CatPackets, EmissionTable, RESONANCE_LINE, tracking
+from radpy.transport.IMC import Kernel, SelectionIndex
 from radpy.transport.IMC.Lines import BLOCK_SIZE
 from radpy.utils import Relativity, Sampling
 from tests.support import needs_library, needs_atomic_data, AtomicDataPath, GraySphere

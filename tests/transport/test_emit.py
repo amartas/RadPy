@@ -3,7 +3,7 @@ import pytest
 import torch as tch
 import radpy as rp
 from radpy import constants as cst
-from radpy.transport.IMC import EmissionTable, EmitSource, PacketBudget, tracking
+from radpy.transport import EmissionTable, EmitSource, PacketBudget, tracking
 from radpy.utils import Planck as plk
 from tests.support import GraySphere, needs_library
 

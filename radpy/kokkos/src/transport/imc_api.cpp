@@ -3,125 +3,115 @@
 #include <vector>
 #include <Kokkos_Core.hpp>
 #include "exec_space.hpp"
-#include "permute.hpp"
+#include "packets.hpp"
 #include "imc_kernel.hpp"
 #include "radpy_imc.h"
 
 namespace radpy {
 
-// Calls the kernel variant of one mesh class and one gamma-ray flag for the
-// line flags
-template <bool GAMMA, int32_t GEOMETRY>
+// Calls the kernel variant of one mesh class, one gamma-ray flag, and one
+// interface flag for the line flags
+template <bool GAMMA, bool DIFFUSION_INTERFACE, int32_t GEOMETRY>
 static void dispatch_lines(const ExecSpace &exec, const ImcTables &tables,
-                           const ImcPackets &packets, int64_t n_packets, uint64_t seed,
+                           const TransportPackets &packets, int64_t n_packets, uint64_t seed,
                            const double *supplied_random) {
     const bool downbranching = tables.line_downbranching != 0;
     const bool line_resonance = tables.line_resonance != 0;
     if (line_resonance && packets.resonance_line == nullptr)
         throw std::runtime_error("The line resonances need the packet field resonance_line.");
     if (downbranching && line_resonance)
-        launch_substep<GAMMA, true, true, GEOMETRY>(exec, tables, packets, n_packets, seed,
-                                                    supplied_random);
+        launch_substep<GAMMA, true, true, DIFFUSION_INTERFACE, GEOMETRY>(
+            exec, tables, packets, n_packets, seed, supplied_random);
     else if (downbranching)
-        launch_substep<GAMMA, true, false, GEOMETRY>(exec, tables, packets, n_packets, seed,
-                                                     supplied_random);
+        launch_substep<GAMMA, true, false, DIFFUSION_INTERFACE, GEOMETRY>(
+            exec, tables, packets, n_packets, seed, supplied_random);
     else if (line_resonance)
-        launch_substep<GAMMA, false, true, GEOMETRY>(exec, tables, packets, n_packets, seed,
-                                                     supplied_random);
+        launch_substep<GAMMA, false, true, DIFFUSION_INTERFACE, GEOMETRY>(
+            exec, tables, packets, n_packets, seed, supplied_random);
     else
-        launch_substep<GAMMA, false, false, GEOMETRY>(exec, tables, packets, n_packets, seed,
-                                                      supplied_random);
+        launch_substep<GAMMA, false, false, DIFFUSION_INTERFACE, GEOMETRY>(
+            exec, tables, packets, n_packets, seed, supplied_random);
 }
 
-// Calls the kernel variant of one mesh class for the gamma-ray flag
-template <int32_t GEOMETRY>
+// Calls the kernel variant of one mesh class and one interface flag for the
+// gamma-ray flag
+template <bool DIFFUSION_INTERFACE, int32_t GEOMETRY>
 static void dispatch_gamma(const ExecSpace &exec, const ImcTables &tables,
-                           const ImcPackets &packets, int64_t n_packets, uint64_t seed,
+                           const TransportPackets &packets, int64_t n_packets, uint64_t seed,
                            const double *supplied_random) {
     if (tables.has_gamma != 0)
-        dispatch_lines<true, GEOMETRY>(exec, tables, packets, n_packets, seed, supplied_random);
+        dispatch_lines<true, DIFFUSION_INTERFACE, GEOMETRY>(exec, tables, packets, n_packets,
+                                                            seed, supplied_random);
     else
-        dispatch_lines<false, GEOMETRY>(exec, tables, packets, n_packets, seed, supplied_random);
+        dispatch_lines<false, DIFFUSION_INTERFACE, GEOMETRY>(exec, tables, packets, n_packets,
+                                                             seed, supplied_random);
 }
 
-// Calls the kernel variant for the mesh class and for the gamma-ray flag
+// Calls the kernel variant for the mesh class, for the interface to a
+// diffusion region, and for the gamma-ray flag
 static void dispatch_substep(const ExecSpace &exec, const ImcTables &tables,
-                             const ImcPackets &packets, int64_t n_packets, uint64_t seed,
+                             const TransportPackets &packets, int64_t n_packets, uint64_t seed,
                              const double *supplied_random) {
+    const bool diffusion_interface = tables.diffusion_interface != 0;
+    if (diffusion_interface && packets.diffusion_pending == nullptr)
+        throw std::runtime_error("The interface to a diffusion region needs the packet field "
+                                 "diffusion_pending.");
+    if (diffusion_interface && tables.geometry != IMC_GEOMETRY_SPHERICAL_1D)
+        throw std::runtime_error("The IMC kernel has the interface to a diffusion region only "
+                                 "for the mesh class Spherical1D.");
     switch (tables.geometry) {
     case IMC_GEOMETRY_SPHERICAL_1D:
-        dispatch_gamma<IMC_GEOMETRY_SPHERICAL_1D>(exec, tables, packets, n_packets, seed,
-                                                  supplied_random);
+        if (diffusion_interface)
+            dispatch_gamma<true, IMC_GEOMETRY_SPHERICAL_1D>(exec, tables, packets, n_packets,
+                                                            seed, supplied_random);
+        else
+            dispatch_gamma<false, IMC_GEOMETRY_SPHERICAL_1D>(exec, tables, packets, n_packets,
+                                                             seed, supplied_random);
         break;
     case IMC_GEOMETRY_SPHERICAL_2D:
-        dispatch_gamma<IMC_GEOMETRY_SPHERICAL_2D>(exec, tables, packets, n_packets, seed,
-                                                  supplied_random);
+        dispatch_gamma<false, IMC_GEOMETRY_SPHERICAL_2D>(exec, tables, packets, n_packets, seed,
+                                                         supplied_random);
         break;
     case IMC_GEOMETRY_SPHERICAL_3D:
-        dispatch_gamma<IMC_GEOMETRY_SPHERICAL_3D>(exec, tables, packets, n_packets, seed,
-                                                  supplied_random);
+        dispatch_gamma<false, IMC_GEOMETRY_SPHERICAL_3D>(exec, tables, packets, n_packets, seed,
+                                                         supplied_random);
         break;
     default:
         throw std::runtime_error("The IMC kernel has no code for this mesh class.");
     }
 }
 
-static void permute_packets(const ExecSpace &exec, const ImcPackets &packets, int64_t n_packets,
-                            const PositionView &new_position, void *field_copy) {
-    permute_field<double, 3>(exec, packets.X, n_packets, new_position, field_copy);
-    permute_field<double, 3>(exec, packets.D, n_packets, new_position, field_copy);
-    permute_field<float, 1>(exec, packets.nu, n_packets, new_position, field_copy);
-    permute_field<double, 1>(exec, packets.E, n_packets, new_position, field_copy);
-    permute_field<int32_t, 1>(exec, packets.idx, n_packets, new_position, field_copy);
-    permute_field<float, 1>(exec, packets.tau_remaining, n_packets, new_position, field_copy);
-    permute_field<float, 1>(exec, packets.t_remaining, n_packets, new_position, field_copy);
-    permute_field<float, 1>(exec, packets.t_escape, n_packets, new_position, field_copy);
-    permute_field<int8_t, 1>(exec, packets.gamma, n_packets, new_position, field_copy);
-    permute_field<int32_t, 1>(exec, packets.resonance_line, n_packets, new_position, field_copy);
-}
+// A live packet of the IMC kernel is in the mesh and has time in the step.
+// A packet that waits for the operator of a diffusion region is not live
+struct ImcLiveRule {
+    const float *t_remaining;
+    const int32_t *idx;
+    const float *t_escape;
+    const int8_t *diffusion_pending;
+    float t_eps;
+
+    KOKKOS_INLINE_FUNCTION bool operator()(const int64_t i) const {
+        const bool waits = (diffusion_pending != nullptr) && (diffusion_pending[i] != 0);
+        return (t_remaining[i] > t_eps) && (idx[i] >= 0) && (t_escape[i] != t_escape[i])
+               && (!waits);
+    }
+};
 
 // Stable partition of the first n_active packets into the live packets and
-// then the others.  A live packet is in the mesh and has time in the step.
-// Returns the number of live packets
-static int64_t compact(const ExecSpace &exec, const ImcPackets &packets, const ImcScratch &scratch,
-                       int64_t n_active, double t_eps) {
+// then the others.  Returns the number of live packets
+static int64_t compact(const ExecSpace &exec, const TransportPackets &packets,
+                       const TransportScratch &scratch, int64_t n_active, double t_eps) {
     if (n_active <= 0) return 0;
-    if (scratch.capacity < n_active || scratch.new_position == nullptr || scratch.is_live == nullptr
-        || scratch.field_copy == nullptr)
-        throw std::runtime_error("The work memory of the compaction is too small.");
-    PositionView new_position(scratch.new_position, n_active);
-    LiveView is_live(scratch.is_live, n_active);
-    const float *t_remaining = packets.t_remaining;
-    const int32_t *idx = packets.idx;
-    const float *t_escape = packets.t_escape;
-    const float t_eps_f32 = (float)t_eps;
-    int64_t n_live = 0;
-    Kokkos::parallel_scan(
-        "radpy_imc_live_scan", RangePolicy(exec, 0, n_active),
-        KOKKOS_LAMBDA(const int64_t i, int64_t &n_live_before, const bool is_final) {
-            const bool live = (t_remaining[i] > t_eps_f32) && (idx[i] >= 0)
-                              && (t_escape[i] != t_escape[i]);
-            if (is_final) {
-                new_position(i) = n_live_before;
-                is_live(i) = live ? 1 : 0;
-            }
-            n_live_before += live ? 1 : 0;
-        },
-        n_live);
+    const ImcLiveRule live_rule{packets.t_remaining, packets.idx, packets.t_escape,
+                                packets.diffusion_pending, (float)t_eps};
+    PositionView new_position;
+    const int64_t n_live = partition_live(exec, scratch, n_active, live_rule, new_position);
     if (n_live == n_active || n_live == 0) return n_live;
-    // new_position(i) holds the number of live packets before i.  A packet
-    // that is not live goes after all live packets, in its initial sequence
-    Kokkos::parallel_for(
-        "radpy_imc_new_position", RangePolicy(exec, 0, n_active),
-        KOKKOS_LAMBDA(const int64_t i) {
-            new_position(i) = is_live(i) ? new_position(i)
-                                         : n_live + (i - new_position(i));
-        });
     permute_packets(exec, packets, n_active, new_position, scratch.field_copy);
     return n_live;
 }
 
-static bool any_gamma(const ExecSpace &exec, const ImcPackets &packets, int64_t n_packets) {
+static bool any_gamma(const ExecSpace &exec, const TransportPackets &packets, int64_t n_packets) {
     if (n_packets <= 0) return false;
     const int8_t *gamma = packets.gamma;
     int64_t n_gamma = 0;
@@ -135,8 +125,8 @@ static bool any_gamma(const ExecSpace &exec, const ImcPackets &packets, int64_t 
 // Observer time of the packets that escaped in this call.  An observer at a
 // large distance in the direction D receives a packet that escaped at the
 // position X at the time t - X.D / c, relative to a packet from the origin
-static void set_observer_time(const ExecSpace &exec, const ImcPackets &packets, int64_t n_packets,
-                              double dt, double t_start, double c_light) {
+static void set_observer_time(const ExecSpace &exec, const TransportPackets &packets,
+                              int64_t n_packets, double dt, double t_start, double c_light) {
     if (n_packets <= 0) return;
     const double *X = packets.X;
     const double *D = packets.D;
@@ -159,8 +149,8 @@ static void set_observer_time(const ExecSpace &exec, const ImcPackets &packets, 
 struct PoolState {
     ExecSpace *exec;
     ImcTables tables;
-    const ImcPackets *packets;
-    const ImcScratch *scratch;
+    const TransportPackets *packets;
+    const TransportScratch *scratch;
     int64_t n_packets;
     int64_t n_active;
     int64_t n_substeps;
@@ -169,9 +159,12 @@ struct PoolState {
 };
 
 // The substep loop of one pool.  The compaction keeps the live packets at
-// the start of the arrays, so a substep does no work for the other packets
+// the start of the arrays, so a substep does no work for the other packets.
+// With stop_count more than zero, the loop stops when that number of packets
+// or fewer are live at a compaction: a caller that moves packets with two
+// methods then does not wait for a few slow packets
 static void run_pool(PoolState &pool, double dt, double t_start, int64_t max_substeps,
-                     int64_t compact_every) {
+                     int64_t compact_every, int64_t stop_count) {
     const double t_eps = pool.tables.t_eps;
     pool.n_active = compact(*pool.exec, *pool.packets, *pool.scratch, pool.n_packets, t_eps);
     pool.has_gamma = any_gamma(*pool.exec, *pool.packets, pool.n_active);
@@ -181,9 +174,11 @@ static void run_pool(PoolState &pool, double dt, double t_start, int64_t max_sub
         dispatch_substep(*pool.exec, pool.tables, *pool.packets, pool.n_active,
                          pool.seed + (uint64_t)n_substeps, nullptr);
         n_substeps += 1;
-        if ((n_substeps % compact_every) == 0)
+        if ((n_substeps % compact_every) == 0) {
             pool.n_active = compact(*pool.exec, *pool.packets, *pool.scratch, pool.n_active,
                                     t_eps);
+            if (stop_count > 0 && pool.n_active <= stop_count) break;
+        }
     }
     pool.n_substeps = n_substeps;
     set_observer_time(*pool.exec, *pool.packets, pool.n_packets, dt, t_start,
@@ -197,7 +192,7 @@ static void run_pool(PoolState &pool, double dt, double t_start, int64_t max_sub
 
 extern "C" {
 
-int imc_substep(const ImcTables *tables, const ImcPackets *packets, int64_t n_packets,
+int imc_substep(const ImcTables *tables, const TransportPackets *packets, int64_t n_packets,
                 int64_t random_seed, int64_t substep_index, const double *supplied_random,
                 void *stream) {
     return radpy::guarded(-1, [&]() {
@@ -208,15 +203,16 @@ int imc_substep(const ImcTables *tables, const ImcPackets *packets, int64_t n_pa
     });
 }
 
-int64_t imc_compact(const ImcPackets *packets, const ImcScratch *scratch, int64_t n_active,
-                    double t_eps, void *stream) {
+int64_t imc_compact(const TransportPackets *packets, const TransportScratch *scratch,
+                    int64_t n_active, double t_eps, void *stream) {
     return radpy::guarded((int64_t)-1, [&]() {
         return radpy::compact(radpy::exec_for(stream), *packets, *scratch, n_active, t_eps);
     });
 }
 
 int imc_propagate(int64_t n_pools, const ImcPool *pools, ImcPoolResult *results, double dt,
-                  double t_start, int64_t max_substeps, int64_t compact_every) {
+                  double t_start, int64_t max_substeps, int64_t compact_every,
+                  int64_t stop_count) {
     return radpy::guarded(-1, [&]() {
         if (compact_every < 1) throw std::runtime_error("compact_every must be 1 or more.");
         std::vector<radpy::PoolState> states((size_t)n_pools);
@@ -230,7 +226,8 @@ int imc_propagate(int64_t n_pools, const ImcPool *pools, ImcPoolResult *results,
             state.seed = (uint64_t)pools[k].random_seed;
         }
         radpy::for_each_pool(n_pools, [&](int64_t k) {
-            radpy::run_pool(states[(size_t)k], dt, t_start, max_substeps, compact_every);
+            radpy::run_pool(states[(size_t)k], dt, t_start, max_substeps, compact_every,
+                            stop_count);
         });
         for (int64_t k = 0; k < n_pools; ++k) {
             results[k].n_substeps = states[(size_t)k].n_substeps;

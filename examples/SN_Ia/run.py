@@ -10,6 +10,7 @@ Usage:
     python run.py --model model.h5 --atomic-data atomic.h5 --ideal-gas
     python run.py --model model.h5 --atomic-data atomic.h5 --line-epsilon collisional \
         --line-resonance --line-downbranching
+    python run.py --model model.h5 --atomic-data atomic.h5 --hmc --tau-ddmc 20 --tau-spatial 40
 
 The model file is an HDF5 file with these datasets:
 
@@ -66,8 +67,8 @@ def Run(model_path, atomic_data_path, output_dir, t_end=100.0 * cst.day2s, dt_fr
         n_bins=4000, nu_min=1.0e14, nu_max=2.0e16, packets_per_day=1.0e5,
         thermal_packets_per_step=20000, line_epsilon=1.0, line_resonance=False,
         line_resonance_tau_min=0.01, line_downbranching=False, T_min=100.0, T_max=1.0e8,
-        T_change_damp=1.0, ideal_gas=False, mesh_class="1D", n_phi=8, n_theta=4, device=None,
-        seed=None, verbose=True):
+        T_change_damp=1.0, ideal_gas=False, mesh_class="1D", n_phi=8, n_theta=4, hmc=False,
+        tau_ddmc=5.0, tau_spatial=10.0, device=None, seed=None, verbose=True):
     """
     Run the supernova model and write the spectrum file and the snapshot file.
 
@@ -114,6 +115,20 @@ def Run(model_path, atomic_data_path, output_dir, t_end=100.0 * cst.day2s, dt_fr
         - "1D" for Spherical1D
         - "2D" for Spherical2D with n_phi polar bins
         - "3D" for Spherical3D with n_phi polar bins and n_theta azimuth bins
+    hmc : bool
+        False: the IMC operator moves all packets.
+        True: the HMC operator moves the packets.  It uses the DDMC operator
+        where the gas is opaque and the IMC operator in all other places.
+        The HMC operator needs the mesh class "1D".
+    tau_ddmc : float
+        The HMC operator puts a comoving bin of a cell in the diffusion
+        region if the optical depth of the cell in the bin is this value or
+        more.
+    tau_spatial : float
+        A packet that comes to the diffusion region from a different cell
+        goes into the region if the optical depth of the cell in the bin is
+        this value or more.  If it is less, the packet stays with the IMC
+        operator.
     seed : int, optional
         Seed of the random numbers.
 
@@ -186,6 +201,11 @@ def Run(model_path, atomic_data_path, output_dir, t_end=100.0 * cst.day2s, dt_fr
                            line_resonance=line_resonance,
                            line_resonance_tau_min=line_resonance_tau_min,
                            line_downbranching=line_downbranching)
+    if hmc:
+        transport = rp.transport.HMC(imc, rp.transport.DDMC(), tau_ddmc=tau_ddmc,
+                                     tau_spatial=tau_spatial)
+    else:
+        transport = imc
 
     sim = rp.Sim(mesh)
     sim.Attach("observer", rp.transport.Observer(spectrum, time_binning="log", t_min=t_start,
@@ -211,7 +231,7 @@ def Run(model_path, atomic_data_path, output_dir, t_end=100.0 * cst.day2s, dt_fr
             thermal_emission(mesh, dt)
         snapshot(mesh)
         decay(mesh, dt)
-        imc(sim, dt)
+        transport(sim, dt)
         decay_composition(mesh, dt)
         mesh.Advance(dt)
         if not ideal_gas:
@@ -255,6 +275,15 @@ def Main():
                         help="polar bins of the 2D and 3D meshes")
     parser.add_argument("--n-theta", type=int, default=4,
                         help="azimuth bins of the 3D mesh")
+    parser.add_argument("--hmc", action="store_true",
+                        help="move the packets with the HMC operator: DDMC where the gas "
+                             "is opaque, and IMC in all other places")
+    parser.add_argument("--tau-ddmc", type=float, default=5.0,
+                        help="optical depth of a cell in a bin from which the HMC operator "
+                             "puts the bin of the cell in the diffusion region")
+    parser.add_argument("--tau-spatial", type=float, default=10.0,
+                        help="optical depth of a cell in a bin from which a packet from a "
+                             "different cell goes into the diffusion region")
     parser.add_argument("--seed", type=int, default=None)
     arguments = parser.parse_args()
     line_epsilon = (arguments.line_epsilon if arguments.line_epsilon == "collisional"
@@ -267,7 +296,8 @@ def Main():
                  line_downbranching=arguments.line_downbranching,
                  ideal_gas=arguments.ideal_gas,
                  mesh_class=arguments.mesh, n_phi=arguments.n_phi,
-                 n_theta=arguments.n_theta, seed=arguments.seed)
+                 n_theta=arguments.n_theta, hmc=arguments.hmc, tau_ddmc=arguments.tau_ddmc,
+                 tau_spatial=arguments.tau_spatial, seed=arguments.seed)
     print(f"spectrum: {result['spectrum_path']}")
     print(f"snapshot: {result['snapshot_path']}")
 

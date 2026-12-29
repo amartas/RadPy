@@ -33,6 +33,9 @@ m_e_MeV  = m_e * c_light ** 2 / MeV2erg    # electron rest energy, MeV
 alpha_fs = e_charge ** 2 / (hbar * c_light)  # fine-structure constant
 two_pi   = 2.0 * math.pi
 
+# Extrapolation distance of the Milne problem in mean free paths
+extrapolation_distance = 0.7104
+
 # Standard atomic mass of each element in grams.  The index is the atomic
 # number, and index 0 is not an element
 standard_atomic_mass = (

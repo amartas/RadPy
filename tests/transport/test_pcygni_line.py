@@ -4,7 +4,7 @@ import torch as tch
 import radpy as rp
 from radpy import constants as cst
 from radpy import fields
-from radpy.transport.IMC import Packets
+from radpy.transport import Packets
 from radpy.utils import Sampling
 from tests.support import (needs_library, needs_atomic_data, AtomicDataPath, OutputPath,
                            SimWithPackets)

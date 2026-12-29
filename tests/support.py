@@ -103,7 +103,7 @@ def UniformPackets(mesh, n_packets, E_total, nu, dt, direction="isotropic"):
         "isotropic", or "radial" for directions along the radius vector.
     """
     import torch as tch
-    from radpy.transport.IMC import Packets, tracking
+    from radpy.transport import Packets, tracking
     from radpy.utils import Sampling
     tracker = tracking.TrackerFor(mesh)
     volume = mesh.geometry.volume
@@ -121,11 +121,62 @@ def UniformPackets(mesh, n_packets, E_total, nu, dt, direction="isotropic"):
     packets.t_remaining = float(dt)
     return packets
 
-def SimWithPackets(mesh, packets):
-    """A Sim container whose packet pool holds `packets`."""
+def SimWithPackets(mesh, packets, n_shards=1, batch_size=0):
+    """
+    A Sim container whose packet pool holds `packets`.  The pool has the
+    layout that a transport operator makes: n_shards shards on the device of
+    the mesh, or, with batch_size above zero, one shard in host memory.
+    """
     import radpy as rp
     sim = rp.Sim(mesh)
-    pool = rp.transport.PacketPool([mesh.device])
+    if n_shards > 1:
+        pool = rp.transport.PacketPool([mesh.device] * n_shards)
+    elif batch_size > 0:
+        pool = rp.transport.PacketPool([mesh.device], storage_device="cpu")
+    else:
+        pool = rp.transport.PacketPool([mesh.device])
     pool.Append(packets)
     sim.Attach("packets", pool)
     return sim
+
+# Energy density of a pulse that diffuses from a thin shell at the radius
+# r_shell in an infinite medium, as the mean in each shell of the mesh and in
+# the time range [t_low, t_high].  The radial integral of the Green function
+# of the spherical diffusion equation is analytic
+def AnalyticPulseEnergyDensity(r_borders, t_low, t_high, diffusion_coefficient, r_shell,
+                               E_total, volume):
+    import math
+    import numpy as np
+    from scipy.special import erf
+    nodes, weights = np.polynomial.legendre.leggauss(8)
+    energy_density = np.zeros(volume.shape)
+    for node, weight in zip(nodes, weights):
+        t = 0.5 * (t_high + t_low) + 0.5 * (t_high - t_low) * node
+        width_squared = 4.0 * diffusion_coefficient * t
+        width = math.sqrt(width_squared)
+        integral = (-0.5 * width_squared * (np.exp(-(r_borders - r_shell) ** 2 / width_squared)
+                                            - np.exp(-(r_borders + r_shell) ** 2
+                                                     / width_squared))
+                    + 0.5 * r_shell * math.sqrt(math.pi * width_squared)
+                    * (erf((r_borders - r_shell) / width) + erf((r_borders + r_shell) / width)))
+        energy_density += (0.5 * weight * E_total / (r_shell * math.sqrt(math.pi * width_squared))
+                           * np.diff(integral) / volume)
+    return energy_density
+
+def ShellPackets(mesh, n_packets, r_shell, E_total, nu, dt):
+    """
+    Packets at random positions on the sphere with the radius r_shell, with
+    isotropic directions and the same frequency.
+    """
+    import torch as tch
+    from radpy.transport import Packets, tracking
+    from radpy.utils import Sampling
+    packets = Packets(n_packets, device=mesh.device)
+    packets.X = Sampling.IsotropicDirections(n_packets, device=mesh.device) * float(r_shell)
+    packets.D = Sampling.IsotropicDirections(n_packets, device=mesh.device)
+    packets.nu = float(nu)
+    packets.E = E_total / n_packets
+    packets.idx = tracking.TrackerFor(mesh).Locate(mesh, packets.X)[0]
+    packets.tau_remaining = Sampling.SampleOpticalDepth(n_packets, device=mesh.device)
+    packets.t_remaining = float(dt)
+    return packets

@@ -2,38 +2,25 @@ import contextlib
 import ctypes
 import torch as tch
 from ...kokkos import Library
-from .Packets import STANDARD_FIELDS, RESONANCE_LINE
+from ..PacketKernel import (BORDER_CODES, BORDER_NONE, N_FACES, TransportPackets,
+                            TransportScratch, PacketStruct, Scratch)
 
 # ctypes interface to the IMC kernel.  The structures have the fields of
-# radpy_imc.h in the same sequence
+# radpy_imc.h in the same sequence.  The structures of the packets and of the
+# compaction memory are in PacketKernel.py
 
 _VOID_P, _I64, _I32, _F64 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32, ctypes.c_double
 
-BORDER_CODES = {"open": 0, "absorb": 1, "reflect": 2}
-# A face that is not a border of the mesh and has no border condition.  It is
-# one of these faces:
-# - a point
-# - an axis
-# - an azimuth face of a mesh with a full circle of azimuth cells
-BORDER_NONE = 3
-# Largest number of faces of a cell
-N_FACES = 6
 # Number of random number streams of one packet in one substep, without and
 # with the downbranching
 N_RANDOM_STREAMS = 9
 N_RANDOM_STREAMS_DOWNBRANCHING = 11
+# Number of the streams of the interface to a diffusion region.  They are
+# before the other streams
+N_RANDOM_STREAMS_INTERFACE = 3
 # Kinds of a line selection
 LINE_SCATTERING = 0
 LINE_EMISSION = 1
-# Largest number of bytes in one row of a packet field (three 64-bit floats)
-_ROW_BYTES = 24
-
-# The standard fields, and then the fields that a packet table has only for
-# some features.  The pointer of a field that a table does not have is NULL
-OPTIONAL_FIELDS = (RESONANCE_LINE,)
-
-class ImcPackets(ctypes.Structure):
-    _fields_ = [(spec.name, _VOID_P) for spec in STANDARD_FIELDS + OPTIONAL_FIELDS]
 
 class ImcLineSelection(ctypes.Structure):
     _fields_ = ([(name, _VOID_P) for name in ("segment_start", "super_start", "block_start",
@@ -54,7 +41,8 @@ class ImcTables(ctypes.Structure):
                     "line_upper_level", "line_weight_ratio", "line_upper",
                     "branch_line", "branch_lower_level", "branch_upper_level",
                     "branch_weight_ratio", "branch_kappa",
-                    "branch_A_nu", "level_density", "line_scatter_fraction")]
+                    "branch_A_nu", "level_density", "line_scatter_fraction",
+                    "diffusion_region", "alpha_abs_region", "alpha_scat_region")]
                 + [("scatter_selection", ImcLineSelection),
                    ("emission_selection", ImcLineSelection)]
                 + [(name, _I64) for name in ("n_cells", "n_bins", "n_kn_x", "n_kn_u",
@@ -63,9 +51,10 @@ class ImcTables(ctypes.Structure):
                 + [("border_condition", _I32 * N_FACES)]
                 + [(name, _I32) for name in ("geometry", "homologous", "r_0_is_zero",
                                              "has_gamma", "line_resonance",
-                                             "line_downbranching")]
+                                             "line_downbranching", "diffusion_interface")]
                 + [(name, _F64) for name in ("c_light", "t_expansion", "r_0", "nu_to_MeV",
-                                             "m_e_MeV", "t_eps")])
+                                             "m_e_MeV", "t_eps", "diffusion_tau_gate",
+                                             "extrapolation_distance")])
 
 class ImcLineArgs(ctypes.Structure):
     _fields_ = ([(name, _VOID_P) for name in (
@@ -86,13 +75,10 @@ class ImcLineResonances(ctypes.Structure):
     _fields_ = [(name, _VOID_P) for name in ("bin_resonance_start", "nu", "chi", "epsilon",
                                              "line")]
 
-class ImcScratch(ctypes.Structure):
-    _fields_ = [("new_position", _VOID_P), ("is_live", _VOID_P), ("field_copy", _VOID_P),
-                ("capacity", _I64)]
-
 class ImcPool(ctypes.Structure):
-    _fields_ = [("tables", ctypes.POINTER(ImcTables)), ("packets", ctypes.POINTER(ImcPackets)),
-                ("scratch", ctypes.POINTER(ImcScratch)), ("n_packets", _I64),
+    _fields_ = [("tables", ctypes.POINTER(ImcTables)),
+                ("packets", ctypes.POINTER(TransportPackets)),
+                ("scratch", ctypes.POINTER(TransportScratch)), ("n_packets", _I64),
                 ("random_seed", _I64), ("stream", _VOID_P)]
 
 class ImcPoolResult(ctypes.Structure):
@@ -105,14 +91,16 @@ def Lib(device):
     global _ready
     library = Library.Lib(device)
     if not _ready:
-        library.imc_substep.argtypes = [ctypes.POINTER(ImcTables), ctypes.POINTER(ImcPackets),
+        library.imc_substep.argtypes = [ctypes.POINTER(ImcTables),
+                                        ctypes.POINTER(TransportPackets),
                                         _I64, _I64, _I64, _VOID_P, _VOID_P]
         library.imc_substep.restype = ctypes.c_int
-        library.imc_compact.argtypes = [ctypes.POINTER(ImcPackets), ctypes.POINTER(ImcScratch),
-                                        _I64, _F64, _VOID_P]
+        library.imc_compact.argtypes = [ctypes.POINTER(TransportPackets),
+                                        ctypes.POINTER(TransportScratch), _I64, _F64, _VOID_P]
         library.imc_compact.restype = _I64
         library.imc_propagate.argtypes = [_I64, ctypes.POINTER(ImcPool),
-                                          ctypes.POINTER(ImcPoolResult), _F64, _F64, _I64, _I64]
+                                          ctypes.POINTER(ImcPoolResult), _F64, _F64, _I64, _I64,
+                                          _I64]
         library.imc_propagate.restype = ctypes.c_int
         library.imc_line_transport_opacity.argtypes = [ctypes.POINTER(ImcLineArgs), _VOID_P]
         library.imc_line_transport_opacity.restype = ctypes.c_int
@@ -125,47 +113,6 @@ def Lib(device):
         library.imc_line_selection_weights.restype = ctypes.c_int
         _ready = True
     return library
-
-def PacketStruct(packets):
-    """
-    The ImcPackets structure with the pointers to the fields of a Packets
-    table that the kernel uses.  The table must stay alive for the time of
-    the kernel call.
-    """
-    struct = ImcPackets()
-    for spec in STANDARD_FIELDS + OPTIONAL_FIELDS:
-        field = packets.fields.get(spec.name)
-        if field is None:
-            if spec in STANDARD_FIELDS:
-                raise KeyError(f"The packets have no field '{spec.name}'.")
-            continue
-        if field.dtype != spec.dtype:
-            raise TypeError(f"The packet field {spec.name} has the data type {field.dtype}, "
-                            f"but the kernel needs {spec.dtype}.")
-        if not field.is_contiguous():
-            raise ValueError(f"The packet field {spec.name} must be contiguous.")
-        setattr(struct, spec.name, field.data_ptr() if field.numel() > 0 else None)
-    return struct
-
-def Scratch(n_packets, device):
-    """
-    Work memory of the compaction from the torch allocator.  The library
-    allocates no device memory, because memory that torch holds in its cache
-    is not available to a second allocator.
-
-    Returns
-    -------
-    tensors : tuple
-        The tensors, which must stay alive for the time of the kernel call.
-    struct : ImcScratch
-    """
-    capacity = max(int(n_packets), 1)
-    new_position = tch.empty(capacity, dtype=tch.int64, device=device)
-    is_live = tch.empty(capacity, dtype=tch.int8, device=device)
-    field_copy = tch.empty(capacity * _ROW_BYTES, dtype=tch.uint8, device=device)
-    struct = ImcScratch(new_position.data_ptr(), is_live.data_ptr(), field_copy.data_ptr(),
-                        capacity)
-    return (new_position, is_live, field_copy), struct
 
 def Substep(tables, packets, n_packets, random_seed, substep_index, supplied_random=None):
     """
@@ -181,6 +128,8 @@ def Substep(tables, packets, n_packets, random_seed, substep_index, supplied_ran
         (n_streams, n_packets) 64-bit random numbers that replace the Philox
         generator.  n_streams is N_RANDOM_STREAMS, or
         N_RANDOM_STREAMS_DOWNBRANCHING for tables with the downbranching.
+        Tables with the interface to a diffusion region have
+        N_RANDOM_STREAMS_INTERFACE more streams, which are the first streams.
     """
     if n_packets <= 0:
         return
@@ -190,6 +139,8 @@ def Substep(tables, packets, n_packets, random_seed, substep_index, supplied_ran
     if supplied_random is not None:
         n_streams = (N_RANDOM_STREAMS_DOWNBRANCHING if tables.line_downbranching
                      else N_RANDOM_STREAMS)
+        if tables.diffusion_interface:
+            n_streams += N_RANDOM_STREAMS_INTERFACE
         if (supplied_random.dtype != tch.float64 or not supplied_random.is_contiguous()
                 or supplied_random.numel() != n_streams * n_packets):
             raise ValueError(f"supplied_random must be a contiguous 64-bit tensor with "
@@ -215,9 +166,11 @@ def Compact(packets, n_active, t_eps):
                                                      int(n_active), float(t_eps), stream),
                                  "imc_compact"))
 
-def Propagate(jobs, dt, t_start, max_substeps, compact_every):
+def Propagate(jobs, dt, t_start, max_substeps, compact_every, stop_count=0):
     """
-    Move the packets of each job through the time step.
+    Move the packets of each job through the time step.  With stop_count
+    more than zero, the loop of a job stops when that number of packets or
+    fewer are live at a compaction.
 
     Parameters
     ----------
@@ -258,7 +211,8 @@ def Propagate(jobs, dt, t_start, max_substeps, compact_every):
                 handle = Library.StreamHandle(stream)
             pools[k].stream = handle.value
         Library.Check(library.imc_propagate(n_jobs, pools, results, float(dt), float(t_start),
-                                            int(max_substeps), int(compact_every)),
+                                            int(max_substeps), int(compact_every),
+                                            int(stop_count)),
                       "imc_propagate")
     return [(int(results[k].n_substeps), int(results[k].n_active)) for k in range(n_jobs)]
 

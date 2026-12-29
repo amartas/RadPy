@@ -3,7 +3,7 @@ import numpy as np
 import torch as tch
 import radpy as rp
 from radpy import constants as cst
-from radpy.transport.IMC import tracking
+from radpy.transport import tracking
 from tests.support import GraySphere, UniformPackets, SimWithPackets, needs_library
 
 # IMC transport on the Spherical3D mesh:

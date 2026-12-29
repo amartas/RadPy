@@ -4,6 +4,9 @@
 #include <Kokkos_Core.hpp>
 #include "exec_space.hpp"
 #include "philox.hpp"
+#include "search.hpp"
+#include "frame.hpp"
+#include "diffusion_boundary.hpp"
 #include "imc_geometry.hpp"
 #include "imc_lines.hpp"
 #include "radpy_imc.h"
@@ -22,7 +25,6 @@ using WorkFloat = double;
 using WorkFloat = float;
 #endif
 
-constexpr double kTwoPi = 6.283185307179586;
 // Below this E / m_e c^2, the exact Klein-Nishina formula loses its leading
 // terms to rounding, and a Taylor series replaces it
 constexpr double kKleinNishinaSeriesLimit = 1.0e-2;
@@ -31,6 +33,18 @@ constexpr double kKleinNishinaSeriesLimit = 1.0e-2;
 // for the line that emits it
 constexpr uint32_t kRandomStreams = 9;
 constexpr uint32_t kRandomStreamsDownbranching = 11;
+// The interface to a diffusion region adds three streams before the other
+// streams:
+// - the test of the entry into the region
+// - the cosine of a reflected direction
+// - the azimuth of a reflected direction
+constexpr uint32_t kRandomStreamsInterface = 3;
+// Coefficients of the energy factor of a packet that enters a diffusion
+// region against the flow, and the upper limit of 1 / |mu| in that factor
+// (Wollaeger et al. 2013)
+constexpr double kEntryEnergyInverseMu = 0.55;
+constexpr double kEntryEnergyMu = 1.25;
+constexpr double kEntryEnergyInverseMuMax = 1.0e3;
 // Lower limit of the random number of an optical depth sample, -ln(u).  The
 // random number generator can give zero, and the logarithm of zero is an
 // infinite optical depth: the packet then has no more interactions.  The
@@ -47,80 +61,12 @@ enum PathEvent : int32_t {
     EVENT_LINE_RESONANCE = 4
 };
 
-// Lower limit of a 64-bit divisor.  The 32-bit type has no number this small
-template <class Float>
-KOKKOS_INLINE_FUNCTION constexpr Float tiny_divisor() {
-    if constexpr (sizeof(Float) == 8) return Float(1e-300);
-    else return Float(0);
-}
-
-// Velocity of the flow at the position X.  Without the homologous flag, the
-// velocity is zero (a static mesh, or a run with relativity = False)
+// Velocity of the flow at the position X for the frame transforms of the
+// kernel
 KOKKOS_INLINE_FUNCTION void flow_velocity(const ImcTables &tables, double Xx, double Xy, double Xz,
                                           double &vx, double &vy, double &vz) {
-    if (!tables.homologous) {
-        vx = Xx - Xx;
-        vy = vx;
-        vz = vx;
-        return;
-    }
-    if (tables.r_0_is_zero) {
-        vx = Xx / tables.t_expansion;
-        vy = Xy / tables.t_expansion;
-        vz = Xz / tables.t_expansion;
-        return;
-    }
-    double radius = Kokkos::sqrt(dot3(Xx, Xy, Xz, Xx, Xy, Xz));
-    radius = radius > 1e-30 ? radius : 1e-30;
-    const double factor = (radius - tables.r_0) / (radius * tables.t_expansion);
-    vx = Xx * factor;
-    vy = Xy * factor;
-    vz = Xz * factor;
-}
-
-// Ratio of the comoving frequency to the lab frequency, gamma (1 - v.D / c)
-template <class Float>
-KOKKOS_INLINE_FUNCTION Float doppler_factor(Float Dx, Float Dy, Float Dz, Float vx, Float vy,
-                                            Float vz, Float c_light) {
-    const Float v_dot_D = dot3(vx, vy, vz, Dx, Dy, Dz) / c_light;
-    const Float beta_squared = dot3(vx, vy, vz, vx, vy, vz) / (c_light * c_light);
-    Float one_minus_beta_squared = Float(1) - beta_squared;
-    one_minus_beta_squared = one_minus_beta_squared > Float(1e-30) ? one_minus_beta_squared
-                                                              : Float(1e-30);
-    const Float lorentz = Float(1) / Kokkos::sqrt(one_minus_beta_squared);
-    return lorentz * (Float(1) - v_dot_D);
-}
-
-// Lorentz transform of a frequency and a direction into the frame that moves
-// with the velocity v, with the aberration of the direction
-template <class Float>
-KOKKOS_INLINE_FUNCTION void boost(Float nu, Float Dx, Float Dy, Float Dz, Float vx, Float vy,
-                                  Float vz, Float c_light, Float &nu_out, Float &Dx_out,
-                                  Float &Dy_out, Float &Dz_out) {
-    const Float beta_x = vx / c_light;
-    const Float beta_y = vy / c_light;
-    const Float beta_z = vz / c_light;
-    Float beta_squared = dot3(beta_x, beta_y, beta_z, beta_x, beta_y, beta_z);
-    beta_squared = beta_squared > Float(1e-30) ? beta_squared : Float(1e-30);
-    Float one_minus_beta_squared = Float(1) - beta_squared;
-    one_minus_beta_squared = one_minus_beta_squared < Float(1) - Float(1e-30)
-                                 ? one_minus_beta_squared
-                                 : Float(1) - Float(1e-30);
-    const Float lorentz = Float(1) / Kokkos::sqrt(one_minus_beta_squared);
-    const Float v_dot_D = dot3(Dx, Dy, Dz, vx, vy, vz) / c_light;
-    nu_out = nu * lorentz * (Float(1) - v_dot_D);
-    const Float beta = Kokkos::sqrt(beta_squared);
-    const Float D_dot_beta_unit = v_dot_D / beta;
-    const Float factor = (lorentz - Float(1)) * D_dot_beta_unit / beta - lorentz;
-    const Float denominator = lorentz * (Float(1) - v_dot_D);
-    Dx_out = (Dx + factor * beta_x) / denominator;
-    Dy_out = (Dy + factor * beta_y) / denominator;
-    Dz_out = (Dz + factor * beta_z) / denominator;
-    Float norm = Kokkos::sqrt(dot3(Dx_out, Dy_out, Dz_out, Dx_out, Dy_out, Dz_out));
-    norm = norm > tiny_divisor<Float>() ? norm : tiny_divisor<Float>();
-    Dx_out = Dx_out / norm;
-    Dy_out = Dy_out / norm;
-    Dz_out = Dz_out / norm;
+    flow_velocity(tables.homologous, tables.r_0_is_zero, tables.t_expansion, tables.r_0, Xx, Xy,
+                  Xz, vx, vy, vz);
 }
 
 // Klein-Nishina total cross section divided by the Thomson cross section at
@@ -143,45 +89,6 @@ KOKKOS_INLINE_FUNCTION double klein_nishina_ratio(double E_over_m_e) {
     const double series = 1.0 + E_over_m_e * (-2.0 + E_over_m_e * (5.2 + E_over_m_e
                                  * (-13.3 + E_over_m_e * (1144.0 / 35.0))));
     return E_over_m_e < kKleinNishinaSeriesLimit ? series : exact;
-}
-
-// Direction after a scattering of the direction D by the angle with the
-// cosine cos_scatter and by the azimuth about D
-template <class Float>
-KOKKOS_INLINE_FUNCTION void scatter_direction(Float Dx, Float Dy, Float Dz, Float cos_scatter,
-                                              Float azimuth, Float &Dx_out, Float &Dy_out,
-                                              Float &Dz_out) {
-    const Float sin_squared = Float(1) - cos_scatter * cos_scatter;
-    const Float sin_scatter = Kokkos::sqrt(sin_squared > Float(0) ? sin_squared : Float(0));
-    const Float cos_azimuth = Kokkos::cos(azimuth);
-    const Float sin_azimuth = Kokkos::sin(azimuth);
-    // The reference axis is the coordinate axis with the smallest component
-    // of D, so the cross product is not small
-    const Float abs_x = Kokkos::fabs(Dx);
-    const Float abs_y = Kokkos::fabs(Dy);
-    const Float abs_z = Kokkos::fabs(Dz);
-    const bool use_x = (abs_x <= abs_y) && (abs_x <= abs_z);
-    const bool use_y = (abs_y < abs_x) && (abs_y <= abs_z);
-    const Float axis_x = use_x ? Float(1) : Float(0);
-    const Float axis_y = use_y ? Float(1) : Float(0);
-    const Float axis_z = (!use_x && !use_y) ? Float(1) : Float(0);
-    Float e1_x = Dy * axis_z - Dz * axis_y;
-    Float e1_y = Dz * axis_x - Dx * axis_z;
-    Float e1_z = Dx * axis_y - Dy * axis_x;
-    Float e1_norm = Kokkos::sqrt(dot3(e1_x, e1_y, e1_z, e1_x, e1_y, e1_z));
-    e1_norm = e1_norm > Float(1e-30) ? e1_norm : Float(1e-30);
-    e1_x = e1_x / e1_norm;
-    e1_y = e1_y / e1_norm;
-    e1_z = e1_z / e1_norm;
-    const Float e2_x = Dy * e1_z - Dz * e1_y;
-    const Float e2_y = Dz * e1_x - Dx * e1_z;
-    const Float e2_z = Dx * e1_y - Dy * e1_x;
-    const Float perpendicular_x = e1_x * cos_azimuth + sin_azimuth * e2_x;
-    const Float perpendicular_y = e1_y * cos_azimuth + sin_azimuth * e2_y;
-    const Float perpendicular_z = e1_z * cos_azimuth + sin_azimuth * e2_z;
-    Dx_out = Dx * cos_scatter + sin_scatter * perpendicular_x;
-    Dy_out = Dy * cos_scatter + sin_scatter * perpendicular_y;
-    Dz_out = Dz * cos_scatter + sin_scatter * perpendicular_z;
 }
 
 // Rate of change of the comoving frequency along the path, d nu_cmf / ds,
@@ -242,11 +149,28 @@ KOKKOS_INLINE_FUNCTION double frequency_past_bin_edge(const double *nu_edges, in
 // same upper level.  LINE_RESONANCE adds the lines of the resonance tables,
 // with which a packet interacts at the position where its comoving frequency
 // is the rest frequency of the line.  GEOMETRY is the mesh class
-// (IMC_GEOMETRY_*), which selects the distance and neighbor functions
-template <bool GAMMA, bool DOWNBRANCHING, bool LINE_RESONANCE, int32_t GEOMETRY>
+// (IMC_GEOMETRY_*), which selects the distance and neighbor functions.
+//
+// DIFFUSION_INTERFACE adds the interface to a region of the mesh that a
+// diffusion method moves.  The region is a set of (cell, comoving bin) pairs.
+// A packet that enters the region gets the mark diffusion_pending.  The
+// kernel does not move a packet with the mark: the packet keeps its position
+// and its time for the operator of the region.  A packet gets the mark in
+// two events:
+// - It crosses a face into a pair of the region, and the boundary condition
+//   of the region lets it in.
+// - An interaction leaves it in a pair of the region.
+// The two events need a pair with an optical depth of diffusion_tau_gate or
+// more.  A packet in a pair of the region with a smaller optical depth
+// continues in this kernel
+template <bool GAMMA, bool DOWNBRANCHING, bool LINE_RESONANCE, bool DIFFUSION_INTERFACE,
+          int32_t GEOMETRY>
 struct Substep {
+    static_assert(!DIFFUSION_INTERFACE || GEOMETRY == IMC_GEOMETRY_SPHERICAL_1D,
+                  "The interface to a diffusion region needs the width of a cell along "
+                  "each face normal, which only the Spherical1D geometry has.");
     ImcTables tables;
-    ImcPackets packets;
+    TransportPackets packets;
     int64_t n_packets;
     uint64_t seed;
     // Random numbers from the caller, with the index k * n_packets + i for
@@ -275,7 +199,10 @@ struct Substep {
         const bool in_mesh = idx >= 0;
         const int64_t cell = in_mesh ? (int64_t)idx : 0;
         const bool not_escaped = t_escape != t_escape;
-        const bool active = in_mesh && (t_remaining > tables.t_eps) && not_escaped;
+        bool diffusion_pending = false;
+        if constexpr (DIFFUSION_INTERFACE) diffusion_pending = packets.diffusion_pending[i] != 0;
+        const bool active = in_mesh && (t_remaining > tables.t_eps) && not_escaped
+                            && (!diffusion_pending);
 
         // Comoving frequency and its bin at the start of the path
         double vx, vy, vz;
@@ -539,10 +466,10 @@ struct Substep {
         // side of the face
         const int32_t cell_before = idx;
         idx = crosses_face ? neighbor : idx;
+        double step_past_face = 0.0;
         if (crosses_face) {
             const double radius = Kokkos::sqrt(dot3(Xx, Xy, Xz, Xx, Xy, Xz));
-            const double step_past_face = Kokkos::fmax(1e-9 * Kokkos::fabs(distance_nearest),
-                                                       1e-12 * radius);
+            step_past_face = Kokkos::fmax(1e-9 * Kokkos::fabs(distance_nearest), 1e-12 * radius);
             Xx = Xx + step_past_face * Dx;
             Xy = Xy + step_past_face * Dy;
             Xz = Xz + step_past_face * Dz;
@@ -551,11 +478,11 @@ struct Substep {
         // A face without a neighbor cell is a border of the mesh
         if (crosses_face && neighbor < 0) {
             const int32_t condition = tables.border_condition[face];
-            if (condition == IMC_BORDER_OPEN) {
+            if (condition == TRANSPORT_BORDER_OPEN) {
                 // The propagate loop replaces the zero with the observer time
                 idx = -2;
                 t_escape = 0.0;
-            } else if (condition == IMC_BORDER_ABSORB) {
+            } else if (condition == TRANSPORT_BORDER_ABSORB) {
                 idx = -1;
                 t_remaining = 0.0;
                 Kokkos::atomic_add(&tables.E_border_tally[face], E);
@@ -570,7 +497,7 @@ struct Substep {
                 // this occurs when the step after a reflection was too small
                 // to put the packet back into its cell
                 const double D_dot_outward = (face == 0) ? -D_dot_normal : D_dot_normal;
-                if (condition == IMC_BORDER_REFLECT && D_dot_outward > 0.0) {
+                if (condition == TRANSPORT_BORDER_REFLECT && D_dot_outward > 0.0) {
                     Dx = Dx - 2.0 * D_dot_normal * normal_x;
                     Dy = Dy - 2.0 * D_dot_normal * normal_y;
                     Dz = Dz - 2.0 * D_dot_normal * normal_z;
@@ -580,6 +507,115 @@ struct Substep {
                 Xx = Xx + step_into_cell * Dx;
                 Xy = Xy + step_into_cell * Dy;
                 Xz = Xz + step_into_cell * Dz;
+            }
+        }
+
+        // Interface to the diffusion region: a packet that crosses a face from
+        // a pair that is not in the region into a pair of the region.  The
+        // diffusion boundary condition (Densmore et al. 2007) gives the
+        // probability that the region takes a packet with the direction
+        // cosine mu about the face normal in the comoving frame:
+        // coefficient * (1 + 1.5 |mu|).  The coefficient is that of the new
+        // pair with the Fleck factor of the new cell, which is the
+        // coefficient of the leak in the opposite direction.  The region
+        // takes the packet at the crossing point with its time, or the
+        // packet goes back into its cell
+        if constexpr (DIFFUSION_INTERFACE) {
+            if (crosses_face && (neighbor >= 0) && (!is_gamma)) {
+                const int64_t cell_new = (int64_t)neighbor;
+                const int64_t pair_new = cell_new * n_bins + bin_clamped;
+                const bool enters_region = (tables.diffusion_region[cell_bin] == 0)
+                                           && (tables.diffusion_region[pair_new] != 0);
+                const double alpha_abs_new = tables.alpha_abs_region[pair_new];
+                const double alpha_scat_new = tables.alpha_scat_region[pair_new];
+                const double width_new = spherical_1d_width(tables, cell_new);
+                if (enters_region && ((alpha_abs_new + alpha_scat_new) * width_new
+                                      >= tables.diffusion_tau_gate)) {
+                    double u_entry, u_reflect_cos, u_reflect_azimuth;
+                    if (supplied_random != nullptr) {
+                        u_entry = supplied_random[0 * n_packets + i];
+                        u_reflect_cos = supplied_random[1 * n_packets + i];
+                        u_reflect_azimuth = supplied_random[2 * n_packets + i];
+                    } else {
+                        const uint32_t offset =
+                            (uint32_t)i * ((DOWNBRANCHING ? kRandomStreamsDownbranching
+                                                          : kRandomStreams)
+                                           + kRandomStreamsInterface);
+                        u_entry = philox_uniform(seed, offset + 0u);
+                        u_reflect_cos = philox_uniform(seed, offset + 1u);
+                        u_reflect_azimuth = philox_uniform(seed, offset + 2u);
+                    }
+                    // The unit vector of the face normal, and the sign of the
+                    // motion of the packet along it.  The normal of the face 0
+                    // points into the cell that the packet leaves, and the
+                    // normal of each other face points out of that cell
+                    double normal_x, normal_y, normal_z;
+                    spherical_normal(Xx, Xy, Xz, face, normal_x, normal_y, normal_z);
+                    const double crossing_sign = (face == 0) ? -1.0 : 1.0;
+                    // Speed of the gas along the normal, divided by c.  It is
+                    // zero on a static mesh and without the velocity of the
+                    // frame transforms
+                    double v_face_x, v_face_y, v_face_z;
+                    flow_velocity(tables, Xx, Xy, Xz, v_face_x, v_face_y, v_face_z);
+                    const double U = dot3(v_face_x, v_face_y, v_face_z, normal_x, normal_y,
+                                          normal_z) / c_light;
+                    const double mu_lab = dot3(Dx, Dy, Dz, normal_x, normal_y, normal_z);
+                    const double aberration_divisor = 1.0 - mu_lab * U;
+                    const double mu_cmf = (mu_lab - U) / (aberration_divisor > 1e-30
+                                                              ? aberration_divisor : 1e-30);
+                    const double mu_abs = Kokkos::fabs(mu_cmf);
+                    const double coefficient = densmore_coefficient(
+                        width_new, alpha_abs_new, alpha_scat_new, tables.fleck_factor[cell_new],
+                        tables.extrapolation_distance);
+                    const bool enters = u_entry < coefficient * (1.0 + 1.5 * mu_abs);
+                    if (enters) {
+                        // A packet that enters against the flow gets the
+                        // energy factor 1 + 2 U (0.55 / |mu| - 1.25 |mu|), which
+                        // corrects the boundary condition of the comoving
+                        // frame for the motion of the face (Wollaeger et al.
+                        // 2013)
+                        const double inverse_mu = Kokkos::fmin(
+                            1.0 / (mu_abs > 1e-30 ? mu_abs : 1e-30), kEntryEnergyInverseMuMax);
+                        if (mu_cmf < 0.0)
+                            E = E * (1.0 + 2.0 * U * (kEntryEnergyInverseMu * inverse_mu
+                                                      - kEntryEnergyMu * mu_abs));
+                        diffusion_pending = true;
+                    } else {
+                        // The packet goes back into its cell with a direction
+                        // from the cosine law about the normal in the comoving
+                        // frame.  Its comoving frequency and energy do not
+                        // change
+                        const double mu_reflect_cmf = -crossing_sign * Kokkos::sqrt(u_reflect_cos);
+                        const double reflect_divisor = 1.0 + mu_reflect_cmf * U;
+                        const double mu_reflect_lab =
+                            (mu_reflect_cmf + U) / (reflect_divisor > 1e-30 ? reflect_divisor
+                                                                            : 1e-30);
+                        double D_reflect_x, D_reflect_y, D_reflect_z;
+                        rotate_direction<double>(normal_x, normal_y, normal_z, mu_reflect_lab,
+                                                 kTwoPi * u_reflect_azimuth, D_reflect_x,
+                                                 D_reflect_y, D_reflect_z);
+                        double D_reflect_norm = Kokkos::sqrt(
+                            dot3(D_reflect_x, D_reflect_y, D_reflect_z, D_reflect_x, D_reflect_y,
+                                 D_reflect_z));
+                        D_reflect_norm = D_reflect_norm > 1e-30 ? D_reflect_norm : 1e-30;
+                        const double frame_divisor = 1.0 - mu_reflect_lab * U;
+                        const double frame_factor =
+                            (1.0 - mu_lab * U) / (frame_divisor > 1e-30 ? frame_divisor : 1e-30);
+                        E = E * frame_factor;
+                        nu = nu * frame_factor;
+                        // The position goes back to the face, and then a small
+                        // step along the normal into the cell
+                        const double radius = Kokkos::sqrt(dot3(Xx, Xy, Xz, Xx, Xy, Xz));
+                        const double step_into_cell = 1e-9 * (radius > 1.0 ? radius : 1.0);
+                        Xx = Xx - step_past_face * Dx - crossing_sign * step_into_cell * normal_x;
+                        Xy = Xy - step_past_face * Dy - crossing_sign * step_into_cell * normal_y;
+                        Xz = Xz - step_past_face * Dz - crossing_sign * step_into_cell * normal_z;
+                        Dx = D_reflect_x / D_reflect_norm;
+                        Dy = D_reflect_y / D_reflect_norm;
+                        Dz = D_reflect_z / D_reflect_norm;
+                        idx = cell_before;
+                    }
+                }
             }
         }
 
@@ -603,23 +639,27 @@ struct Substep {
             u_emission_bin, u_in_bin, u_tau;
         double u_line = 0.0;
         double u_branch = 0.0;
+        const uint32_t stream_first = DIFFUSION_INTERFACE ? kRandomStreamsInterface : 0u;
         if (supplied_random != nullptr) {
-            u_scatter = supplied_random[0 * n_packets + i];
-            u_iso_cos = supplied_random[1 * n_packets + i];
-            u_iso_azimuth = supplied_random[2 * n_packets + i];
-            u_kn_cos = supplied_random[3 * n_packets + i];
-            u_kn_azimuth = supplied_random[4 * n_packets + i];
-            u_thermalize = supplied_random[5 * n_packets + i];
-            u_emission_bin = supplied_random[6 * n_packets + i];
-            u_in_bin = supplied_random[7 * n_packets + i];
-            u_tau = supplied_random[8 * n_packets + i];
+            const double *streams = supplied_random + (int64_t)stream_first * n_packets;
+            u_scatter = streams[0 * n_packets + i];
+            u_iso_cos = streams[1 * n_packets + i];
+            u_iso_azimuth = streams[2 * n_packets + i];
+            u_kn_cos = streams[3 * n_packets + i];
+            u_kn_azimuth = streams[4 * n_packets + i];
+            u_thermalize = streams[5 * n_packets + i];
+            u_emission_bin = streams[6 * n_packets + i];
+            u_in_bin = streams[7 * n_packets + i];
+            u_tau = streams[8 * n_packets + i];
             if constexpr (DOWNBRANCHING) {
-                u_line = supplied_random[9 * n_packets + i];
-                u_branch = supplied_random[10 * n_packets + i];
+                u_line = streams[9 * n_packets + i];
+                u_branch = streams[10 * n_packets + i];
             }
         } else {
-            const uint32_t offset = (uint32_t)i * (DOWNBRANCHING ? kRandomStreamsDownbranching
-                                                                 : kRandomStreams);
+            const uint32_t offset =
+                (uint32_t)i * ((DOWNBRANCHING ? kRandomStreamsDownbranching : kRandomStreams)
+                               + stream_first)
+                + stream_first;
             u_scatter = philox_uniform(seed, offset + 0u);
             u_iso_cos = philox_uniform(seed, offset + 1u);
             u_iso_azimuth = philox_uniform(seed, offset + 2u);
@@ -796,10 +836,10 @@ struct Substep {
             const double cos_high = cos_high_0 + (cos_high_1 - cos_high_0) * column_weight;
             const double cos_compton = cos_low + (cos_high - cos_low) * row_weight;
             WorkFloat D_compton_x, D_compton_y, D_compton_z;
-            scatter_direction<WorkFloat>((WorkFloat)Dx, (WorkFloat)Dy, (WorkFloat)Dz,
-                                         (WorkFloat)cos_compton,
-                                         (WorkFloat)(kTwoPi * u_kn_azimuth), D_compton_x,
-                                         D_compton_y, D_compton_z);
+            rotate_direction<WorkFloat>((WorkFloat)Dx, (WorkFloat)Dy, (WorkFloat)Dz,
+                                        (WorkFloat)cos_compton,
+                                        (WorkFloat)(kTwoPi * u_kn_azimuth), D_compton_x,
+                                        D_compton_y, D_compton_z);
             compton_energy_ratio = WorkFloat(1)
                                    / (WorkFloat(1)
                                       + E_in_over_m_e * (WorkFloat(1) - (WorkFloat)cos_compton));
@@ -888,6 +928,7 @@ struct Substep {
             nu = frequency_past_bin_edge(nu_edges, n_bins, bin_clamped, dnu_ds >= 0.0,
                                          doppler_in_work);
 
+        bool is_gamma_after = is_gamma;
         if constexpr (GAMMA) {
             // A gamma-ray packet that the gas absorbed, or that lost its
             // energy to an electron, continues as an optical packet
@@ -895,7 +936,28 @@ struct Substep {
                                          && (emits_again || compton_thermalizes);
             if (tables.E_gamma_tally != nullptr && becomes_optical)
                 Kokkos::atomic_add(&tables.E_gamma_tally[cell_now], E);
-            packets.gamma[i] = (is_gamma && !becomes_optical) ? (int8_t)1 : (int8_t)0;
+            is_gamma_after = is_gamma && !becomes_optical;
+            packets.gamma[i] = is_gamma_after ? (int8_t)1 : (int8_t)0;
+        }
+
+        if constexpr (DIFFUSION_INTERFACE) {
+            // An interaction can leave the packet in a pair of the region.
+            // The bin is the bin of the comoving frequency in 32 bits, from
+            // the lab frequency that the packet table holds: the operator of
+            // the region finds the bin of the packet in the same way
+            if (interacts && (!is_gamma_after) && (idx >= 0)) {
+                const float nu_cmf_stored = (float)((double)(float)nu_lab_out * doppler_out);
+                int64_t bin_out = count_below(nu_edges, 0, n_bins + 1, (double)nu_cmf_stored) - 1;
+                bin_out = bin_out < 0 ? 0 : (bin_out > n_bins - 1 ? n_bins - 1 : bin_out);
+                const int64_t pair_out = cell_now * n_bins + bin_out;
+                const double tau_pair = (tables.alpha_abs_region[pair_out]
+                                         + tables.alpha_scat_region[pair_out])
+                                        * spherical_1d_width(tables, cell_now);
+                if ((tables.diffusion_region[pair_out] != 0)
+                    && (tau_pair >= tables.diffusion_tau_gate))
+                    diffusion_pending = true;
+            }
+            packets.diffusion_pending[i] = diffusion_pending ? (int8_t)1 : (int8_t)0;
         }
 
         const WorkFloat u_tau_work = (WorkFloat)u_tau;
@@ -918,10 +980,12 @@ struct Substep {
     }
 };
 
-template <bool GAMMA, bool DOWNBRANCHING, bool LINE_RESONANCE, int32_t GEOMETRY>
-void launch_substep(const ExecSpace &exec, const ImcTables &tables, const ImcPackets &packets,
+template <bool GAMMA, bool DOWNBRANCHING, bool LINE_RESONANCE, bool DIFFUSION_INTERFACE,
+          int32_t GEOMETRY>
+void launch_substep(const ExecSpace &exec, const ImcTables &tables,
+                    const TransportPackets &packets,
                     int64_t n_packets, uint64_t seed, const double *supplied_random) {
-    Substep<GAMMA, DOWNBRANCHING, LINE_RESONANCE, GEOMETRY> substep{
+    Substep<GAMMA, DOWNBRANCHING, LINE_RESONANCE, DIFFUSION_INTERFACE, GEOMETRY> substep{
         tables, packets, n_packets, seed, supplied_random};
     Kokkos::parallel_for("radpy_imc_substep", RangePolicy(exec, 0, n_packets), substep);
 }

@@ -1,8 +1,8 @@
 import torch as tch
-from ...mesh import StandardFields as fld
-from ...utils import Planck as plk
-from ...utils import Relativity as rel
-from ...utils import Sampling as smp
+from ..mesh import StandardFields as fld
+from ..utils import Planck as plk
+from ..utils import Relativity as rel
+from ..utils import Sampling as smp
 from .Packets import Packets
 
 def PacketBudget(E_cell, n_packets):

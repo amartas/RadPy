@@ -1,9 +1,12 @@
 import torch as tch
-from ....utils import Sampling as smp
+from ...utils import Sampling as smp
 
 GEOMETRY = 0
 # Face 0 is the inner sphere of a cell and face 1 is the outer sphere
 FACE_BORDERS = ("r_inner", "r_outer")
+# The kernel variant of this mesh class has the interface to a diffusion
+# region
+HAS_DIFFUSION_INTERFACE = True
 
 def Locate(mesh, X):
     """

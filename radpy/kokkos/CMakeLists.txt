@@ -24,6 +24,7 @@ set(RADPY_SOURCES
   src/opacity/sobolev.cpp
   src/transport/imc_api.cpp
   src/transport/imc_line_tables.cpp
+  src/transport/ddmc_api.cpp
   src/state/temperature.cpp)
 
 # Kokkos permits one runtime in a process, so all kernels are in one library.

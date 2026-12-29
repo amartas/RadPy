@@ -94,6 +94,11 @@ LINE_EPSILON = FieldSpec("opacity", "line_epsilon", ("cells", "line_upper_levels
                          description="fraction of the interactions with the lines of "
                                      "each upper level that is absorption")
 
+# Transport (the state that the transport operators share)
+DIFFUSION_REGION = FieldSpec("transport", "diffusion_region", _CELLS_BINS, dtype=tch.bool,
+                             description="True for a (cell, comoving bin) pair that a "
+                                         "diffusion method moved in the last transport step")
+
 def SourceEnergy(source_name):
     """Definition of the energy field of the source `source_name`."""
     return FieldSpec("source", f"{source_name}_energy", _CELLS, units="erg",

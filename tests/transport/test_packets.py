@@ -1,6 +1,6 @@
 import pytest
 import torch as tch
-from radpy.transport.IMC import Packets, PacketPool, PacketFieldSpec, CatPackets
+from radpy.transport import Packets, PacketPool, PacketFieldSpec, CatPackets
 from tests.support import needs_cuda
 
 def _Numbered(n_packets, device="cpu", first=0):

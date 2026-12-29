@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 #include <Kokkos_Core.hpp>
+#include "search.hpp"
+#include "frame.hpp"
 #include "radpy_imc.h"
 
 // Functions of the mesh classes for the IMC kernel:
@@ -28,25 +30,6 @@ constexpr double kConePlaneCos = 1e-12;
 // The quadratic for the cone has only its linear root when
 // |Dz^2 - cos^2| is below this value (a ray along the cone)
 constexpr double kConeLinearLimit = 1e-14;
-
-template <class Float>
-KOKKOS_INLINE_FUNCTION Float dot3(Float ax, Float ay, Float az, Float bx, Float by, Float bz) {
-    return ax * bx + ay * by + az * bz;
-}
-
-// Number of the entries of values[first : first + n] that are less than x
-template <class Entry, class Value>
-KOKKOS_INLINE_FUNCTION int64_t count_below(const Entry *values, int64_t first,
-                                           int64_t n_entries, Value value) {
-    int64_t low = 0;
-    int64_t high = n_entries;
-    while (low < high) {
-        const int64_t middle = (low + high) / 2;
-        if (values[first + middle] < value) low = middle + 1;
-        else high = middle;
-    }
-    return low;
-}
 
 // Distance along the ray (X, D) to the sphere of the given radius about the
 // origin, or infinity when the ray does not hit the sphere
@@ -171,6 +154,12 @@ KOKKOS_INLINE_FUNCTION int32_t spherical_1d_neighbor(const ImcTables &tables, in
     return neighbor >= tables.geometry_size_0 ? -1 : neighbor;
 }
 
+// Length of a cell along the normal of its two faces: the radial width of
+// the shell
+KOKKOS_INLINE_FUNCTION double spherical_1d_width(const ImcTables &tables, int64_t cell) {
+    return tables.geometry_values_1[cell] - tables.geometry_values_0[cell];
+}
+
 // Spherical 2D mesh.  The flat cell index is i_r * n_phi + i_phi
 
 KOKKOS_INLINE_FUNCTION void spherical_2d_distance(const ImcTables &tables, double Xx, double Xy,
@@ -228,7 +217,7 @@ KOKKOS_INLINE_FUNCTION void spherical_3d_axis_indices(const ImcTables &tables, i
 // True when the azimuth cells are a full circle.  The azimuth faces of a
 // wedge at the two ends of its azimuth range are borders of the mesh
 KOKKOS_INLINE_FUNCTION bool azimuth_is_full_circle(const ImcTables &tables) {
-    return tables.border_condition[4] == IMC_BORDER_NONE;
+    return tables.border_condition[4] == TRANSPORT_BORDER_NONE;
 }
 
 KOKKOS_INLINE_FUNCTION void spherical_3d_distance(const ImcTables &tables, double Xx, double Xy,

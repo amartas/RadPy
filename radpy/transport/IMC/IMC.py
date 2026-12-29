@@ -1,52 +1,21 @@
 import logging
 import torch as tch
 from ... import constants as cst
-from ...Operator import Operator
-from ...Sim import StoreSpec
 from ...mesh import StandardFields as fld
-from ..Observer import Observer
+from ..Estimators import WriteLineEstimators
+from ..MonteCarlo import MonteCarloTransport, StepTallies
+from ..Packets import RESONANCE_LINE
+from ..tracking import TrackerFor
+from . import Interface
 from . import Kernel
 from . import KleinNishina as kn
-from .Emit import EmissionTable, EmitSource
-from .Estimators import WriteEstimators, WriteLineEstimators
 from .Lines import BuildLineTables, LineConstants, LINE_FIELDS
-from .Mirrors import DeviceMirrors
-from .Packets import PacketPool, RESONANCE_LINE
-from .tracking import TrackerFor
 
 _log = logging.getLogger("radpy")
 
 # Philox keys of the shards are further apart than the number of substeps of
 # a time step, so two shards do not use the same key in one step
 SEED_STRIDE = 1 << 24
-
-class PacketRate:
-    """
-    Number of packets of a source as a rate: packets for each second of the
-    time step.  Each step gets one packet or more.
-    """
-
-    def __init__(self, packets_per_second):
-        self.packets_per_second = float(packets_per_second)
-
-    def Count(self, dt):
-        return max(1, int(round(self.packets_per_second * float(dt))))
-
-class BorderEnergy:
-    """
-    Energy that the "absorb" borders of the mesh removed.
-
-    Attributes
-    ----------
-    total : dict
-        Energy for each border name since the start of the run [erg].
-    last_step : dict
-        Energy for each border name in the last transport step [erg].
-    """
-
-    def __init__(self, border_names):
-        self.total = {name: 0.0 for name in border_names}
-        self.last_step = {name: 0.0 for name in border_names}
 
 class KernelTables:
     """
@@ -56,32 +25,29 @@ class KernelTables:
     Attributes
     ----------
     struct : Kernel.ImcTables
-    J_nu_tally : tch.Tensor
-        (n_cells, n_bins) sum of E * path * Doppler^2 of the packet paths in
-        each cell and comoving bin [erg cm].
-    E_absorbed_tally : tch.Tensor
-        (n_cells,) energy that the gas absorbed [erg].
-    E_gamma_tally : tch.Tensor
-        (n_cells,) energy that gamma-ray packets deposited [erg].
-    E_border_tally : tch.Tensor
-        (N_FACES,) energy that each border face absorbed [erg].
+    tallies : StepTallies
+        The tallies that the kernel adds to.
+    J_nu_tally, E_absorbed_tally, E_gamma_tally, E_border_tally : tch.Tensor
+        The tensors of `tallies`.
     J_blue_tally : tch.Tensor or None
         The tally of the radiation that arrives at each resonance of the
         line tables, for an operator with line_J_blue.
+    line_tables : LineTables or None
+        The line tables on the device of the structure.
     """
 
-    def __init__(self, struct, tensors, J_nu_tally, E_absorbed_tally, E_gamma_tally,
-                 E_border_tally, line_tables=None, J_blue_tally=None):
+    def __init__(self, struct, tensors, tallies, line_tables=None):
         self.struct = struct
         self.tensors = tensors
+        self.tallies = tallies
         self.line_tables = line_tables
-        self.J_nu_tally = J_nu_tally
-        self.E_absorbed_tally = E_absorbed_tally
-        self.E_gamma_tally = E_gamma_tally
-        self.E_border_tally = E_border_tally
-        self.J_blue_tally = J_blue_tally
+        self.J_nu_tally = tallies.J_nu
+        self.E_absorbed_tally = tallies.E_absorbed
+        self.E_gamma_tally = tallies.E_gamma
+        self.E_border_tally = tallies.E_border
+        self.J_blue_tally = tallies.J_blue
 
-class IMC(Operator):
+class IMC(MonteCarloTransport):
     """
     Implicit Monte Carlo transport (Fleck and Cummings 1971).
 
@@ -95,6 +61,13 @@ class IMC(Operator):
     4. The Kokkos kernel moves all packets.
     5. Packets that left through an open border go to sim.observer.
     6. The tallies become the fields of the radiation group.
+
+    The steps 1 to 3 are BeginStep, and the steps 5 and 6 are EndStep
+    (MonteCarloTransport).  Step 4 is BuildStepTables, which makes the tables
+    of the kernel for each transport device, and Propagate.  An operator that
+    uses IMC for a part of the radiation calls these stages.  It gives the
+    part of the mesh that a diffusion method moves as a DiffusionInterface
+    object (BuildStepTables, RelocationGate) and as a region (EndStep).
 
     Parameters
     ----------
@@ -187,9 +160,6 @@ class IMC(Operator):
 
     With line_resonance, the packets get the field resonance_line.
     """
-    reads = (fld.ALPHA_ABS, fld.ALPHA_SCAT, fld.EMISSIVITY)
-    writes = (fld.J_NU, fld.E_ABSORBED, fld.E_GAMMA_DEPOSITED, fld.GAMMA_DEPOSITION_RATE,
-              fld.T_RAD)
 
     def __init__(self, n_packets, devices=None, batch_size=0, relativity=True,
                  max_substeps=100000, compact_every=128, t_eps_max=1e-9,
@@ -198,10 +168,8 @@ class IMC(Operator):
         if not isinstance(n_packets, dict):
             raise TypeError("n_packets must be a dict that gives the number of packets "
                             "for each source name.")
-        self.n_packets = dict(n_packets)
-        self.devices = None if devices is None else [tch.device(device) for device in devices]
-        self.batch_size = int(batch_size)
-        self.relativity = bool(relativity)
+        super().__init__(n_packets, devices=devices, batch_size=batch_size,
+                         relativity=relativity)
         self.max_substeps = int(max_substeps)
         self.compact_every = int(compact_every)
         self.t_eps_max = float(t_eps_max)
@@ -221,20 +189,10 @@ class IMC(Operator):
             self.reads = type(self).reads + LINE_FIELDS
         if self.line_J_blue:
             self.writes = type(self).writes + (fld.J_BLUE,)
-        self.mirrors = DeviceMirrors()
         self._kn_tables = {}
         self._line_constants = {}
 
     def Prepare(self, mesh):
-        if mesh.spectrum is None:
-            raise ValueError("The IMC transport needs a frequency grid "
-                             "(mesh.AttachSpectrum).")
-        if mesh.flow.kind not in ("static", "homologous"):
-            raise ValueError(f"The IMC kernel has no code for a {mesh.flow.kind} flow.")
-        for name in (fld.ALPHA_ABS, fld.ALPHA_SCAT, fld.EMISSIVITY):
-            if not mesh.Has(name):
-                raise ValueError(f"The IMC transport needs the field {name.path}.  "
-                                 f"Compute the opacity before the first transport step.")
         if self.uses_lines:
             if "lines" not in mesh.axes or not all(mesh.Has(spec) for spec in LINE_FIELDS):
                 raise ValueError(
@@ -248,38 +206,8 @@ class IMC(Operator):
                     "frequency, and the frequency does not drift without a velocity.")
         super().Prepare(mesh)
 
-    def TransportDevices(self, mesh):
-        devices = self.devices or [mesh.device]
-        if devices[0] != mesh.device:
-            raise ValueError(f"The first transport device must be the home device of "
-                             f"the mesh ({mesh.device}), but it is {devices[0]}.")
-        return devices
-
-    def _MakePool(self, sim):
-        devices = self.TransportDevices(sim.mesh)
-        if self.batch_size > 0 and len(devices) == 1:
-            return PacketPool(devices, storage_device="cpu")
-        return PacketPool(devices)
-
-    def UsesVelocity(self, mesh):
-        """True when the frame transforms use the flow velocity."""
-        return self.relativity and mesh.flow.kind == "homologous"
-
-    def PacketCount(self, source_name, dt):
-        """Number of packets of a source for a time step of the length dt."""
-        if source_name not in self.n_packets:
-            raise KeyError(f"n_packets of the IMC operator has no entry for the source "
-                           f"'{source_name}'.")
-        value = self.n_packets[source_name]
-        return value.Count(dt) if isinstance(value, PacketRate) else int(value)
-
-    def BorderConditions(self, mesh, tracker):
-        """Kernel code of the border condition of each face number."""
-        codes = [Kernel.BORDER_NONE] * Kernel.N_FACES
-        for face, border_name in enumerate(tracker.FACE_BORDERS):
-            if border_name in mesh.borders:
-                codes[face] = Kernel.BORDER_CODES[mesh.borders[border_name]]
-        return codes
+    def PacketFields(self):
+        return (RESONANCE_LINE,) if self.line_resonance else ()
 
     def LineConstantsOn(self, mesh, device):
         """
@@ -313,9 +241,9 @@ class IMC(Operator):
         return table
 
     def BuildKernelTables(self, mesh, device, dt, emission_table, has_gamma,
-                          line_tables=None):
+                          line_tables=None, tallies=None, interface=None):
         """
-        The tables of the kernel for one transport device, with zero tallies.
+        The tables of the kernel for one transport device.
 
         Parameters
         ----------
@@ -329,6 +257,13 @@ class IMC(Operator):
         line_tables : LineTables, optional
             The line tables of the step on the home device of the mesh
             (BuildLineTables).
+        tallies : StepTallies, optional
+            The tallies of the step on `device`, to which the kernel adds.
+            The default is new tallies with zero in each entry.
+        interface : DiffusionInterface, optional
+            The region of the mesh that a diffusion method moves.  The
+            kernel then gives the mark diffusion_pending to a packet that
+            enters the region, and does not move a packet with the mark.
 
         Returns
         -------
@@ -351,15 +286,13 @@ class IMC(Operator):
         def Zeros(*shape):
             return tch.zeros(shape, device=device, dtype=tch.float64)
 
-        J_nu_tally = Zeros(n_cells, n_bins)
-        E_absorbed_tally = Zeros(n_cells)
-        E_gamma_tally = Zeros(n_cells)
-        E_border_tally = Zeros(Kernel.N_FACES)
+        if tallies is None:
+            tallies = StepTallies(mesh, device)
         kernel_tables = Kernel.ImcTables()
-        kernel_tables.J_nu_tally = J_nu_tally.data_ptr()
-        kernel_tables.E_absorbed_tally = E_absorbed_tally.data_ptr()
-        kernel_tables.E_gamma_tally = E_gamma_tally.data_ptr()
-        kernel_tables.E_border_tally = E_border_tally.data_ptr()
+        kernel_tables.J_nu_tally = tallies.J_nu.data_ptr()
+        kernel_tables.E_absorbed_tally = tallies.E_absorbed.data_ptr()
+        kernel_tables.E_gamma_tally = tallies.E_gamma.data_ptr()
+        kernel_tables.E_border_tally = tallies.E_border.data_ptr()
         kernel_tables.alpha_abs = Pointer(mesh.opacity.alpha_abs)
         kernel_tables.alpha_scat = Pointer(mesh.opacity.alpha_scat)
         kernel_tables.emission_cumulative = Pointer(emission_table.cumulative)
@@ -402,7 +335,15 @@ class IMC(Operator):
         kernel_tables.nu_to_MeV = cst.h_planck / cst.MeV2erg
         kernel_tables.m_e_MeV = cst.m_e_MeV
         kernel_tables.t_eps = min(self.t_eps_max, self.t_eps_fraction * float(dt))
-        J_blue_tally = None
+        if interface is not None:
+            Interface.CheckInterface(mesh, tracker)
+
+            def PointerInt8(tensor):
+                tensor = self.mirrors.Tensor(tensor, device).to(tch.int8).contiguous()
+                tensors.append(tensor)
+                return tensor.data_ptr()
+
+            Interface.SetPointers(kernel_tables, mesh, interface, Pointer, PointerInt8)
         if line_tables is not None:
             if device != mesh.device:
                 line_tables = line_tables.To(device, self.LineConstantsOn(mesh, device))
@@ -410,77 +351,77 @@ class IMC(Operator):
             # opacity that does not include the resonances
             line_tables.SetPointers(kernel_tables, mesh.AxisSize("levels"))
             if self.line_J_blue and line_tables.has_resonances:
-                # A tally has one row or more, so its pointer is valid
-                J_blue_tally = Zeros(max(line_tables.n_resonances, 1))
-                kernel_tables.J_blue_tally = J_blue_tally.data_ptr()
-        return KernelTables(kernel_tables, tensors, J_nu_tally, E_absorbed_tally, E_gamma_tally,
-                            E_border_tally, line_tables, J_blue_tally)
+                if tallies.J_blue is None:
+                    # A tally has one row or more, so its pointer is valid
+                    tallies.J_blue = Zeros(max(line_tables.n_resonances, 1))
+                kernel_tables.J_blue_tally = tallies.J_blue.data_ptr()
+        return KernelTables(kernel_tables, tensors, tallies, line_tables)
 
-    def _Relocate(self, mesh, tracker, shard, E_border):
+    def BuildStepTables(self, mesh, step, interface=None):
         """
-        Find the cell of each packet of a shard on the mesh as it is now.
+        The tables of the kernel for each transport device of a step, with
+        the tallies of the step.  The function also makes the line tables of
+        the step (step.line_tables).
 
-        A packet that is behind a border of the mesh gets the condition of
-        that border:
+        Parameters
+        ----------
+        mesh : Mesh
+        step : TransportStep
+        interface : DiffusionInterface, optional
+            The region of the mesh that a diffusion method moves (see
+            BuildKernelTables).
 
-        - "open": the packet escapes.
-        - "absorb": the border removes the packet.
-        - "reflect": the packet stays in the nearest cell with a direction
-          into the mesh.
+        Returns
+        -------
+        list of KernelTables
+            In the sequence of step.packets.devices.
         """
-        if shard.n == 0:
-            return
-        mesh_here = self.mirrors.Mesh(mesh, shard.device)
-        in_mesh = (shard.idx >= 0) & tch.isnan(shard.t_escape)
-        cell, face = tracker.Locate(mesh_here, shard.X)
-        outside = in_mesh & (cell < 0)
-        if bool(outside.any()):
-            codes = self.BorderConditions(mesh, tracker)
-            nearest_cell = tracker.NearestCell(mesh_here, shard.X)
-            for face_number in range(len(tracker.FACE_BORDERS)):
-                rows = (outside & (face == face_number)).nonzero().squeeze(1)
-                if rows.numel() == 0:
-                    continue
-                code = codes[face_number]
-                if code == Kernel.BORDER_CODES["open"]:
-                    cell[rows] = -2
-                    shard.t_escape[rows] = float(mesh.t)
-                    shard.t_remaining[rows] = 0.0
-                elif code == Kernel.BORDER_CODES["absorb"]:
-                    cell[rows] = -1
-                    E_border[face_number] += float(shard.E[rows].sum())
-                else:
-                    cell[rows] = nearest_cell[rows]
-                    if code == Kernel.BORDER_CODES["reflect"]:
-                        D = shard.D[rows]
-                        normal = tracker.OutwardNormal(mesh_here, shard.X[rows], face[rows])
-                        D_dot_normal = (D * normal).sum(dim=1)
-                        leaves = D_dot_normal > 0.0
-                        shard.D[rows] = tch.where(leaves[:, None],
-                                                  D - 2.0 * D_dot_normal[:, None] * normal, D)
-        shard.idx = tch.where(in_mesh, cell.to(shard.idx.dtype), shard.idx)
+        step.line_tables = self.BuildLineTables(mesh)
+        return [self.BuildKernelTables(mesh, device, step.dt, step.emission_table,
+                                       step.has_gamma, step.line_tables, tallies, interface)
+                for device, tallies in zip(step.packets.devices, step.tallies)]
 
-    def _EmitSources(self, sim, tracker, packets, dt, emission_table):
+    def RelocationGate(self, mesh, interface):
+        """
+        The function for the argument relocation_gate of BeginStep: it
+        applies the boundary condition of the region of `interface` to the
+        packets that the motion of the mesh put into a new cell
+        (Interface.GateRelocations).
+        """
+        Interface.CheckInterface(mesh, TrackerFor(mesh))
+        uses_velocity = self.UsesVelocity(mesh)
+
+        def Gate(mesh_here, shard, in_mesh, cell):
+            return Interface.GateRelocations(mesh, mesh_here, shard, in_mesh, cell, interface,
+                                             self.mirrors, uses_velocity)
+
+        return Gate
+
+    def Propagate(self, sim, step, tables, stop_count=0):
+        """
+        Run the kernel for all shards until each packet is at the end of its
+        time in the step, or has the mark diffusion_pending.  Each call uses
+        a new random seed.
+
+        Parameters
+        ----------
+        sim : Sim
+        step : TransportStep
+        tables : list of KernelTables
+            The tables of each transport device (BuildStepTables).
+        stop_count : int
+            If more than zero, the call stops when this number of packets or
+            fewer still move.  The packets that still move keep their time.
+            An operator that moves packets with two methods uses this, so a
+            pass of the second method does not wait for a few slow packets.
+
+        Returns
+        -------
+        int
+            The largest number of substeps of a shard.
+        """
         mesh = sim.mesh
-        n_emitted = 0
-        for source in mesh.sources.values():
-            new_packets = EmitSource(mesh, tracker, source,
-                                     self.PacketCount(source.name, dt), dt, emission_table,
-                                     self.UsesVelocity(mesh))
-            getattr(mesh.source, fld.SourceEnergy(source.name).name).zero_()
-            if new_packets is not None:
-                n_emitted += new_packets.n
-                packets.Append(new_packets)
-        sim.Count("n_emitted", n_emitted)
-
-    def _HasGamma(self, mesh, packets):
-        if any(source.particle == "gamma" for source in mesh.sources.values()):
-            return True
-        return any(bool(shard.gamma.any()) for shard in packets.shards if shard.n > 0)
-
-    def _Propagate(self, sim, packets, tables, dt):
-        """Run the kernel for all shards.  Returns the largest substep count."""
-        mesh = sim.mesh
+        packets, dt = step.packets, step.dt
         seed = int(tch.randint(0, 2 ** 30, (1,), device="cpu"))
         n_substeps = 0
         if self.batch_size > 0 and not packets.multi:
@@ -488,15 +429,18 @@ class IMC(Operator):
             # for the full time step and then returns
             shard = packets.shards[0]
             device = packets.devices[0]
+            n_batches = max(1, -(-shard.n // self.batch_size))
+            stop_count_batch = max(1, stop_count // n_batches) if stop_count > 0 else 0
             for start in range(0, shard.n, self.batch_size):
                 host_rows = shard.Slice(start, min(start + self.batch_size, shard.n))
                 batch = host_rows.To(device).Contiguous()
                 result = Kernel.Propagate(
                     [(tables[0].struct, batch, seed + start // self.batch_size, None)],
-                    dt, mesh.t, self.max_substeps, self.compact_every)
+                    dt, mesh.t, self.max_substeps, self.compact_every, stop_count_batch)
                 host_rows.CopyFrom(batch)
-                n_substeps = max(n_substeps, self._CheckSubsteps(result[0]))
+                n_substeps = max(n_substeps, self._CheckSubsteps(result[0], stop_count_batch))
             return n_substeps
+        stop_count_shard = max(1, stop_count // packets.n_shards) if stop_count > 0 else 0
         jobs = []
         for k, shard in enumerate(packets.shards):
             if shard.n == 0:
@@ -509,36 +453,41 @@ class IMC(Operator):
         # the kernels start, and the kernel call returns after the last
         # kernel of each shard
         packets.Sync()
-        for result in Kernel.Propagate(jobs, dt, mesh.t, self.max_substeps, self.compact_every):
-            n_substeps = max(n_substeps, self._CheckSubsteps(result))
+        for result in Kernel.Propagate(jobs, dt, mesh.t, self.max_substeps, self.compact_every,
+                                       stop_count_shard):
+            n_substeps = max(n_substeps, self._CheckSubsteps(result, stop_count_shard))
         packets.Sync()
         return n_substeps
 
-    def _CheckSubsteps(self, result):
+    def _CheckSubsteps(self, result, stop_count=0):
         n_substeps, n_active = result
-        if n_substeps >= self.max_substeps and n_active > 0:
+        if n_substeps >= self.max_substeps and n_active > stop_count:
             _log.warning(f"The IMC transport stopped at max_substeps = {self.max_substeps} "
                          f"with {n_active} packets that have time in the step.")
         return n_substeps
 
-    def _Collect(self, sim, packets, observer):
+    def EndStep(self, sim, step, region=None):
         """
-        Move the escaped packets to the observer and remove the packets that
-        a border absorbed.
+        The work of a transport step after the packets moved (see
+        MonteCarloTransport.EndStep).  With line_J_blue, the function also
+        writes radiation.J_blue from the line tables of the step.
+
+        Parameters
+        ----------
+        sim : Sim
+        step : TransportStep
+        region : tch.Tensor, optional
+            (n_cells, n_bins) bool, True for a pair that a diffusion method
+            moved.  A packet in such a pair does not arrive at the line
+            resonances, so a line whose bin is in the region of a cell gets
+            J_nu of that bin.
         """
-        n_escaped = 0
-        for k, shard in enumerate(packets.shards):
-            if shard.n == 0:
-                continue
-            escaped = (shard.idx == -2) | (~tch.isnan(shard.t_escape))
-            in_mesh = (shard.idx >= 0) & (~escaped)
-            if bool(in_mesh.all()):
-                continue
-            escaped_packets = shard.Select(escaped)
-            packets.shards[k] = shard.Select(in_mesh)
-            n_escaped += escaped_packets.n
-            observer.Add(escaped_packets)
-        sim.Count("n_escaped", n_escaped)
+        super().EndStep(sim, step)
+        if self.line_J_blue:
+            home = sim.mesh.device
+            WriteLineEstimators(
+                sim.mesh, step.line_tables,
+                sum(tallies.J_blue.to(home) for tallies in step.tallies), step.dt, region)
 
     def __call__(self, sim, dt):
         """
@@ -550,45 +499,10 @@ class IMC(Operator):
         dt : float
             Length of the time step [s].
         """
-        mesh = sim.mesh
-        dt = float(dt)
-        self.Prepare(mesh)
-        tracker = TrackerFor(mesh)
-        packets = sim.Require(StoreSpec("packets", self._MakePool))
-        observer = sim.Require(StoreSpec("observer", lambda sim: Observer(mesh.spectrum)))
-        border_energy = sim.Require(StoreSpec(
-            "border_energy", lambda sim: BorderEnergy(mesh.borders)))
         with sim.Timer("imc"), tch.no_grad():
-            E_border = [0.0] * Kernel.N_FACES
-            if self.line_resonance:
-                packets.Require(RESONANCE_LINE)
-            packets.RefreshTime(dt)
-            for shard in packets.shards:
-                self._Relocate(mesh, tracker, shard, E_border)
-            emission_table = EmissionTable(mesh)
-            self._EmitSources(sim, tracker, packets, dt, emission_table)
-            has_gamma = self._HasGamma(mesh, packets)
-            line_tables = self.BuildLineTables(mesh)
-            tables = [self.BuildKernelTables(mesh, device, dt, emission_table, has_gamma,
-                                             line_tables)
-                      for device in packets.devices]
-            n_substeps = self._Propagate(sim, packets, tables, dt)
-            self._Collect(sim, packets, observer)
-            home = mesh.device
-            WriteEstimators(
-                mesh,
-                sum(table.J_nu_tally.to(home) for table in tables),
-                sum(table.E_absorbed_tally.to(home) for table in tables),
-                sum(table.E_gamma_tally.to(home) for table in tables), dt)
-            if self.line_J_blue:
-                WriteLineEstimators(
-                    mesh, line_tables,
-                    sum(table.J_blue_tally.to(home) for table in tables), dt)
-            E_border_kernel = sum(table.E_border_tally.to(home) for table in tables).tolist()
-            for face, border_name in enumerate(tracker.FACE_BORDERS):
-                if border_name in border_energy.total:
-                    energy = E_border[face] + E_border_kernel[face]
-                    border_energy.last_step[border_name] = energy
-                    border_energy.total[border_name] += energy
+            step = self.BeginStep(sim, dt)
+            tables = self.BuildStepTables(sim.mesh, step)
+            n_substeps = self.Propagate(sim, step, tables)
+            self.EndStep(sim, step)
         sim.Count("n_imc_substeps", n_substeps)
         return n_substeps

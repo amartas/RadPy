@@ -1,46 +1,10 @@
 #pragma once
 #include <stdint.h>
+#include "radpy_packets.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* One row for each packet. */
-typedef struct {
-    double  *X;             /* (N, 3) position in the lab frame */
-    double  *D;             /* (N, 3) unit direction in the lab frame */
-    float   *nu;            /* (N,) frequency in the lab frame */
-    double  *E;             /* (N,) energy in the lab frame */
-    int32_t *idx;           /* (N,) cell.  It is -1 after a border absorbed the packet, and -2
-                               after the escape */
-    float   *tau_remaining; /* (N,) optical depth to the next interaction */
-    float   *t_remaining;   /* (N,) time that remains in the step */
-    float   *t_escape;      /* (N,) observer time of the escape, NaN before the escape */
-    int8_t  *gamma;         /* (N,) 1 for a gamma-ray packet */
-    int32_t *resonance_line; /* (N,) line of the resonance that the packet crossed last, or
-                                that emitted the packet.  -1 for none.  NULL for packets
-                                without this field (a kernel without line resonances) */
-} ImcPackets;
-
-/* Conditions of a border face (border_condition). */
-enum {
-    IMC_BORDER_OPEN = 0,    /* the packet escapes */
-    IMC_BORDER_ABSORB = 1,  /* the border removes the packet */
-    IMC_BORDER_REFLECT = 2, /* the border mirrors the direction */
-    IMC_BORDER_NONE = 3     /* the face is not a border of the mesh.  A point or an axis:
-                               the packet continues.  An azimuth face: the azimuth cells
-                               are a full circle, and the last azimuth cell is the
-                               neighbor of the first */
-};
-
-/* Largest number of faces of a cell.  The face numbers are:
-   - 0: inner sphere
-   - 1: outer sphere
-   - 2: cone at the smaller polar angle
-   - 3: cone at the larger polar angle
-   - 4: half-plane at the smaller azimuth
-   - 5: half-plane at the larger azimuth */
-#define IMC_N_FACES 6
 
 /* Mesh classes that the kernel can track packets on (geometry). */
 enum {
@@ -94,7 +58,7 @@ typedef struct {
     double *J_nu_tally;        /* (n_cells * n_bins) sum of E * path * Doppler^2, may be NULL */
     double *E_absorbed_tally;  /* (n_cells) energy that the gas absorbed, may be NULL */
     double *E_gamma_tally;     /* (n_cells) energy that gamma-ray packets deposited, may be NULL */
-    double *E_border_tally;    /* (IMC_N_FACES) energy that each border face absorbed */
+    double *E_border_tally;    /* (TRANSPORT_N_FACES) energy that each border face absorbed */
     double *J_blue_tally;      /* (n_resonances) sum of E * Doppler^2 / |d nu_cmf / ds| of the
                                   packets that arrive at each resonance, may be NULL */
     const double *alpha_abs;          /* (n_cells * n_bins) absorption coefficient */
@@ -143,14 +107,21 @@ typedef struct {
     const float   *level_density;       /* (n_cells * n_levels) number density of each level */
     const float   *line_scatter_fraction; /* (n_cells * n_upper) 1 - epsilon of the lines of
                                              each upper level */
+    /* Interface to a region of the mesh that a diffusion method moves
+       (diffusion_interface = 1).  A pair is one cell and one comoving frequency bin.  The
+       opacity of the region is the opacity of the mesh with all lines: with line
+       resonances, alpha_abs and alpha_scat do not include the resonances */
+    const int8_t  *diffusion_region;    /* (n_cells * n_bins) 1 for a pair of the region */
+    const double  *alpha_abs_region;    /* (n_cells * n_bins) absorption coefficient */
+    const double  *alpha_scat_region;   /* (n_cells * n_bins) scattering coefficient */
     ImcLineSelection scatter_selection;  /* the line that scatters a packet in a bin */
     ImcLineSelection emission_selection; /* the branch that emits a packet from an upper
                                             level */
     int64_t n_cells, n_bins, n_kn_x, n_kn_u;
     int64_t geometry_size_0, geometry_size_1, geometry_size_2;
     int64_t n_levels, n_upper;
-    int32_t border_condition[IMC_N_FACES]; /* condition of each face that has no neighbor
-                                              cell */
+    int32_t border_condition[TRANSPORT_N_FACES]; /* condition of each face that has no
+                                                    neighbor cell (TRANSPORT_BORDER_*) */
     int32_t geometry;
     int32_t homologous;               /* 1: the frame transforms use the homologous velocity.
                                          0: they use zero velocity */
@@ -159,27 +130,27 @@ typedef struct {
     int32_t line_resonance;           /* 1: the kernel uses the resonance tables */
     int32_t line_downbranching;       /* 1: a packet that scatters on a line can leave in a
                                          different line of the same upper level */
+    int32_t diffusion_interface;      /* 1: the kernel uses the interface to the diffusion
+                                         region.  The packets then need the field
+                                         diffusion_pending */
     double c_light;
     double t_expansion;               /* time since the start of the homologous expansion */
     double r_0;                       /* radius about which the flow expands */
     double nu_to_MeV;                 /* photon energy in MeV for a frequency of 1 Hz */
     double m_e_MeV;                   /* electron rest energy in MeV */
     double t_eps;                     /* a packet with less time than this is at the step end */
+    double diffusion_tau_gate;        /* a pair of the region takes a packet from the kernel
+                                         when its optical depth, (alpha_abs + alpha_scat) *
+                                         cell width, is this value or more */
+    double extrapolation_distance;    /* extrapolation distance of the diffusion boundary
+                                         condition, in mean free paths */
 } ImcTables;
-
-/* Work memory of the compaction, which the caller supplies. */
-typedef struct {
-    int64_t *new_position; /* (capacity) */
-    int8_t  *is_live;      /* (capacity) */
-    void    *field_copy;   /* (capacity * 24 bytes) */
-    int64_t capacity;
-} ImcScratch;
 
 /* The packets of one transport device. */
 typedef struct {
     const ImcTables *tables;
-    const ImcPackets *packets;
-    const ImcScratch *scratch;
+    const TransportPackets *packets;
+    const TransportScratch *scratch;
     int64_t n_packets;
     int64_t random_seed;
     void *stream;
@@ -194,23 +165,27 @@ typedef struct {
 /* One substep of the first n_packets packets.  supplied_random (NULL, or a device
    pointer to n_streams * n_packets doubles with the index k * n_packets + i for the
    stream k of the packet i) replaces the Philox random numbers.  n_streams is 9, or 11
-   with line_downbranching. */
-int imc_substep(const ImcTables *tables, const ImcPackets *packets, int64_t n_packets,
+   with line_downbranching.  With diffusion_interface, three streams for the interface are
+   before these streams, and n_streams is 12 or 14. */
+int imc_substep(const ImcTables *tables, const TransportPackets *packets, int64_t n_packets,
                 int64_t random_seed, int64_t substep_index,
                 const double *supplied_random, void *stream);
 
 /* Stable partition of the first n_active packets into the live packets and
-   then the others.  Returns the number of live packets. */
-int64_t imc_compact(const ImcPackets *packets, const ImcScratch *scratch,
+   then the others.  A live packet is in the mesh, has time in the step, and has no
+   diffusion_pending mark.  Returns the number of live packets. */
+int64_t imc_compact(const TransportPackets *packets, const TransportScratch *scratch,
                     int64_t n_active, double t_eps, void *stream);
 
 /* Moves the packets of each pool through the time step dt that starts at
    t_start.  Each pool has its own host thread and its own stream, so the
    devices work at the same time.  The function writes the observer time of
-   each packet that escaped.  Returns 0 and fills one result for each pool. */
+   each packet that escaped.  With stop_count more than zero, the loop of a pool
+   stops when that number of packets or fewer are live at a compaction.  Returns 0
+   and fills one result for each pool. */
 int imc_propagate(int64_t n_pools, const ImcPool *pools, ImcPoolResult *results,
                   double dt, double t_start, int64_t max_substeps,
-                  int64_t compact_every);
+                  int64_t compact_every, int64_t stop_count);
 
 /* Inputs and outputs of the functions that make the line tables of a transport step.
    The Sobolev optical depth of a line is

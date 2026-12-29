@@ -1,9 +1,10 @@
 import time
 import numpy as np
 import pytest
+import torch as tch
 import radpy as rp
-from tests.support import needs_library, needs_atomic_data
-from tests.reference.support import DAY, OutputPath, RunExample
+from tests.support import needs_library, needs_atomic_data, AtomicDataPath
+from tests.reference.support import DAY, MODEL_PATH, LoadExample, OutputPath, RunExample
 from tests.reference import compare
 
 # The NLTE example (examples/SN_Ia_NLTE) on the SN Ia toy01 model, against
@@ -131,3 +132,33 @@ def test_plot_of_the_spectra(runs):
         spectra.append((nlte["time"][row] / DAY, wavelength_A, L_lte, L_nlte))
         assert float(L_nlte.sum()) > 0.0
     compare.SpectraPlot(OutputPath("snia_nlte_spectra.pdf"), spectra, PLOT_LABELS)
+
+# The example with the HMC operator.  This short run checks that the NLTE
+# operator gets valid fields from the hybrid transport
+HMC_END_DAY = 2.5
+
+def test_example_runs_with_hmc():
+    result = LoadExample("SN_Ia_NLTE").Run(MODEL_PATH, AtomicDataPath(),
+                                           OutputPath("snia_nlte_hmc"),
+                                           t_end=HMC_END_DAY * DAY, hmc=True, seed=5,
+                                           verbose=False)
+    sim, mesh = result["sim"], result["mesh"]
+    assert abs(mesh.t / DAY - HMC_END_DAY) < 1e-9
+    region = mesh.transport.diffusion_region
+    print(f"pairs in the diffusion region: {float(region.double().mean()):.3f} of all pairs, "
+          f"packets in the DDMC passes: {sim.stats['n_ddmc_packets']}, rounds: "
+          f"{sim.stats['n_hmc_rounds']}")
+    assert bool(region.any()) and not bool(region.all())
+    assert sim.stats["n_ddmc_packets"] > 0 and sim.stats["n_ddmc_census"] > 0
+    assert sim.packets.PendingCount() == 0
+    radiation, gas = mesh.radiation, mesh.gas
+    for values in (radiation.J_nu, radiation.J_blue, gas.T_gas, gas.n_e, gas.ion_fraction):
+        assert bool(tch.isfinite(values).all()) and bool((values >= 0.0).all())
+    # A line whose frequency bin is in the region of a cell has J_nu of that
+    # bin as its J_blue
+    line_table = mesh.axes["lines"].coordinate
+    line_bin = tch.repeat_interleave(tch.arange(mesh.spectrum.n_bins, device=mesh.device),
+                                     line_table.bin_line_start.diff())
+    in_region = region[:, line_bin]
+    assert tch.equal(radiation.J_blue[in_region], radiation.J_nu[:, line_bin][in_region])
+    assert bool((radiation.J_blue[~in_region] > 0.0).any())

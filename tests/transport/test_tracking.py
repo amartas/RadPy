@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 import torch as tch
 import radpy as rp
-from radpy.transport.IMC import tracking
+from radpy.transport import tracking
 
 DEVICE = "cpu"
 

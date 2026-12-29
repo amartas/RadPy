@@ -29,6 +29,7 @@ Usage:
     python run.py --model model.h5 --atomic-data atomic.h5
     python run.py --model model.h5 --atomic-data atomic.h5 --no-J-blue
     python run.py --model model.h5 --atomic-data atomic.h5 --nonthermal
+    python run.py --model model.h5 --atomic-data atomic.h5 --hmc
 
 The model file is an HDF5 file with these datasets:
 
@@ -89,7 +90,8 @@ def Run(model_path, atomic_data_path, output_dir, t_end=100.0 * cst.day2s, dt_fr
         n_bins=4000, nu_min=1.0e14, nu_max=2.0e16, packets_per_day=1.0e5,
         line_epsilon="collisional", line_resonance_tau_min=0.01, line_downbranching=True,
         line_J_blue=True, nonthermal=False, dielectronic=False, dielectronic_fits_path=None,
-        T_min=100.0, T_max=1.0e8, T_change_damp=0.5, device=None, seed=None, verbose=True):
+        T_min=100.0, T_max=1.0e8, T_change_damp=0.5, hmc=False, device=None, seed=None,
+        verbose=True):
     """
     Run the supernova model with NLTE populations and write the spectrum file
     and the snapshot file.
@@ -134,6 +136,12 @@ def Run(model_path, atomic_data_path, output_dir, t_end=100.0 * cst.day2s, dt_fr
     T_change_damp : float
         Fraction of the temperature change of a step that the temperature
         operator applies.
+    hmc : bool
+        False: the IMC operator moves all packets.
+        True: the HMC operator moves the packets.  It uses the DDMC operator
+        where the gas is opaque and the IMC operator in all other places.
+        A line whose frequency bin is in the diffusion region of a cell
+        then gets J_nu of that bin as its J_blue.
     seed : int, optional
         Seed of the random numbers.
 
@@ -203,6 +211,7 @@ def Run(model_path, atomic_data_path, output_dir, t_end=100.0 * cst.day2s, dt_fr
     imc = rp.transport.IMC(n_packets=n_packets, max_substeps=1000000, compact_every=16,
                            line_resonance=True, line_resonance_tau_min=line_resonance_tau_min,
                            line_downbranching=line_downbranching, line_J_blue=line_J_blue)
+    transport = rp.transport.HMC(imc, rp.transport.DDMC()) if hmc else imc
 
     sim = rp.Sim(mesh)
     sim.Attach("observer", rp.transport.Observer(spectrum, time_binning="log", t_min=t_start,
@@ -224,7 +233,7 @@ def Run(model_path, atomic_data_path, output_dir, t_end=100.0 * cst.day2s, dt_fr
         snapshot(mesh)
         decay(mesh, dt)
         # The transport writes radiation.J_nu and radiation.J_blue
-        imc(sim, dt)
+        transport(sim, dt)
         decay_composition(mesh, dt)
         mesh.Advance(dt)
         # The NLTE operator starts from the populations of the last step
@@ -273,6 +282,9 @@ def Main():
     parser.add_argument("--dielectronic-fits", default=None,
                         help="file with fits of the dielectronic recombination "
                              "coefficients")
+    parser.add_argument("--hmc", action="store_true",
+                        help="move the packets with the HMC operator: DDMC where the gas "
+                             "is opaque, and IMC in all other places")
     parser.add_argument("--seed", type=int, default=None)
     arguments = parser.parse_args()
     line_epsilon = (arguments.line_epsilon if arguments.line_epsilon == "collisional"
@@ -284,7 +296,8 @@ def Main():
                  line_downbranching=not arguments.no_line_downbranching,
                  line_J_blue=not arguments.no_J_blue, nonthermal=arguments.nonthermal,
                  dielectronic=arguments.dielectronic,
-                 dielectronic_fits_path=arguments.dielectronic_fits, seed=arguments.seed)
+                 dielectronic_fits_path=arguments.dielectronic_fits, hmc=arguments.hmc,
+                 seed=arguments.seed)
     print(f"spectrum: {result['spectrum_path']}")
     print(f"snapshot: {result['snapshot_path']}")
 

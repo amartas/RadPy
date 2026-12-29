@@ -3,7 +3,7 @@ import pytest
 import torch as tch
 import radpy as rp
 from radpy import constants as cst
-from radpy.transport.IMC import tracking
+from radpy.transport import tracking
 from tests.support import GraySphere, UniformPackets, SimWithPackets, needs_library
 
 # Phase 3 gate 2: the energy checks of the three border conditions

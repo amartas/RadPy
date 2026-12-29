@@ -1,6 +1,6 @@
 import math
 import torch as tch
-from ... import constants as cst
+from .. import constants as cst
 
 def WriteEstimators(mesh, J_nu_tally, E_absorbed_tally, E_gamma_tally, dt):
     """
@@ -40,7 +40,7 @@ def WriteEstimators(mesh, J_nu_tally, E_absorbed_tally, E_gamma_tally, dt):
     J_integrated = (mesh.radiation.J_nu * dnu[None, :]).sum(dim=1)
     mesh.radiation.T_rad = (4.0 * math.pi * J_integrated / (cst.a_rad * cst.c_light)) ** 0.25
 
-def WriteLineEstimators(mesh, line_tables, J_blue_tally, dt):
+def WriteLineEstimators(mesh, line_tables, J_blue_tally, dt, region=None):
     """
     Convert the line tally of a transport step to the field
     radiation.J_blue.  Call this function after WriteEstimators, because it
@@ -56,6 +56,9 @@ def WriteLineEstimators(mesh, line_tables, J_blue_tally, dt):
         resonance [erg cm Hz^-1].
     dt : float
         Length of the time step [s].
+    region : tch.Tensor, optional
+        (n_cells, n_bins) bool, True for a (cell, bin) pair that a diffusion
+        method moved.
 
     Notes
     -----
@@ -73,6 +76,10 @@ def WriteLineEstimators(mesh, line_tables, J_blue_tally, dt):
     A line that is not a resonance of a cell is in the opacity of its
     frequency bin, and the transport has no estimate of the radiation at its
     rest frequency.  Such a line gets J_nu of that bin.
+
+    A packet in a pair of `region` has no position and does not arrive at
+    the resonances of that pair.  A resonance whose bin is in the region of
+    its cell thus also gets J_nu of that bin.
     """
     line_table = mesh.axes["lines"].coordinate
     device = mesh.device
@@ -85,5 +92,10 @@ def WriteLineEstimators(mesh, line_tables, J_blue_tally, dt):
     cell = tch.repeat_interleave(tch.arange(mesh.n_cells, device=device),
                                  line_tables.resonance_row_start.diff())
     line = line_tables.resonance_line[:n_resonances].long()
-    J_blue[cell, line] = J_blue_tally[:n_resonances] / (
+    J_blue_resonance = J_blue_tally[:n_resonances] / (
         4.0 * math.pi * float(dt) * mesh.geometry.volume[cell])
+    if region is not None:
+        from_transport = ~region[cell, line_bin[line]]
+        cell, line, J_blue_resonance = (cell[from_transport], line[from_transport],
+                                        J_blue_resonance[from_transport])
+    J_blue[cell, line] = J_blue_resonance

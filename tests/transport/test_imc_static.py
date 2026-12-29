@@ -4,37 +4,17 @@ import torch as tch
 import radpy as rp
 from radpy import constants as cst
 from radpy import fields
-from radpy.transport.IMC import Kernel, Packets, EmissionTable
+from radpy.transport import Packets, EmissionTable
+from radpy.transport.IMC import Kernel
 from radpy.transport.IMC import KleinNishina as kn
 from radpy.utils import Planck as plk
 from radpy.utils import Sampling
-from tests.support import GraySphere, UniformPackets, SimWithPackets, OutputPath, needs_library
+from tests.support import (GraySphere, UniformPackets, SimWithPackets, OutputPath,
+                           AnalyticPulseEnergyDensity, needs_library)
 
 # Phase 3 gate 2: the static analytic tests
 
 pytestmark = needs_library
-
-# Energy density of a pulse that diffuses from a thin shell at the radius
-# r_shell in an infinite medium, as the mean in each shell of the mesh and in
-# the time range [t_low, t_high].  The radial integral of the Green function
-# of the spherical diffusion equation is analytic
-def _AnalyticPulseEnergyDensity(r_borders, t_low, t_high, diffusion_coefficient, r_shell,
-                                E_total, volume):
-    from scipy.special import erf
-    nodes, weights = np.polynomial.legendre.leggauss(8)
-    energy_density = np.zeros(volume.shape)
-    for node, weight in zip(nodes, weights):
-        t = 0.5 * (t_high + t_low) + 0.5 * (t_high - t_low) * node
-        width_squared = 4.0 * diffusion_coefficient * t
-        width = math.sqrt(width_squared)
-        integral = (-0.5 * width_squared * (np.exp(-(r_borders - r_shell) ** 2 / width_squared)
-                                            - np.exp(-(r_borders + r_shell) ** 2
-                                                     / width_squared))
-                    + 0.5 * r_shell * math.sqrt(math.pi * width_squared)
-                    * (erf((r_borders - r_shell) / width) + erf((r_borders + r_shell) / width)))
-        energy_density += (0.5 * weight * E_total / (r_shell * math.sqrt(math.pi * width_squared))
-                           * np.diff(integral) / volume)
-    return energy_density
 
 # A gray pulse diffuses in a static sphere with pure scattering.  The
 # radiation temperature profile agrees with the solution of the diffusion
@@ -73,8 +53,8 @@ def test_diffusing_pulse():
     mean_errors = {}
     for step, color in zip(compare_steps, ("black", "crimson", "forestgreen", "royalblue")):
         t = step * dt
-        analytic = _AnalyticPulseEnergyDensity(r_borders, t - dt, t, diffusion_coefficient,
-                                               r_shell, E_pulse, volume)
+        analytic = AnalyticPulseEnergyDensity(r_borders, t - dt, t, diffusion_coefficient,
+                                              r_shell, E_pulse, volume)
         T_analytic = (analytic / cst.a_rad) ** 0.25
         mean_errors[step] = float(np.abs(profiles[step] - T_analytic).mean()
                                   / T_analytic.mean())

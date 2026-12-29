@@ -3,7 +3,7 @@ import pytest
 import torch as tch
 import radpy as rp
 from radpy import constants as cst
-from radpy.transport.IMC import DeviceMirrors, MeshMirror, tracking
+from radpy.transport import DeviceMirrors, MeshMirror, tracking
 from tests.support import GraySphere, UniformPackets, needs_library
 
 # Phase 5 gate: a packet pool in shards on two or more transport devices, and

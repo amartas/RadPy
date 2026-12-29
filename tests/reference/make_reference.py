@@ -1,9 +1,10 @@
 """
-Write the reference spectra of the Type Ia supernova tests.
+Write the reference files of the tests in this directory.
 
-Each reference is a run of the example with more packets than a test run.
-Write the references again only after a change that is intended to change the
-spectra.
+A reference of the Type Ia supernova tests is a run of the example with more
+packets than a test run.  The reference of the ten-group outflow test is a run
+with the IMC operator.  Write a reference again only after a change that is
+intended to change its results.
 """
 import argparse
 import datetime
@@ -19,6 +20,8 @@ from tests.reference import support
 
 # The seeds of the test runs start at 2
 SEED = 242
+# Name of the reference of the ten-group outflow test
+TEN_GROUP = "ten_group"
 
 def WriteReference(spectrum_path, reference_path, attributes):
     with h5py.File(spectrum_path, "r") as source, h5py.File(reference_path, "w") as target:
@@ -50,22 +53,38 @@ def MakeReference(name, packet_factor):
           flush=True)
     tch.cuda.reset_peak_memory_stats()
 
+def MakeTenGroupReference():
+    # The import is here, because the test file is not necessary for the
+    # other references
+    from tests.reference import test_ten_group_outflow as ten_group
+    run = ten_group.Run("imc", seed=SEED, verbose=True)
+    path = ten_group.REFERENCE_PATH
+    ten_group.WriteRun(run, path, dict(
+        method="imc", seed=SEED, n_source_packets=ten_group.N_SOURCE_PACKETS,
+        wall_time=run["wall_time"], date=datetime.date.today().isoformat()))
+    print(f"{path}: {run['wall_time']:.0f} s, {os.path.getsize(path) / 1e6:.2f} MB",
+          flush=True)
+
 def Main():
+    names = list(support.REFERENCE_OPTIONS) + [TEN_GROUP]
     parser = argparse.ArgumentParser(description=__doc__.strip().split("\n\n")[0])
     parser.add_argument("names", nargs="*", metavar="name",
-                        help=f"references to write, from {list(support.REFERENCE_OPTIONS)} "
-                             "(default: all)")
+                        help=f"references to write, from {names} (default: all)")
     parser.add_argument("--packet-factor", type=float, default=20.0,
-                        help="number of packets as a multiple of the default number of the "
-                             "example (default: %(default)s)")
+                        help="number of packets of a supernova reference as a multiple of "
+                             "the default number of the example (default: %(default)s)")
     arguments = parser.parse_args()
-    unknown_names = set(arguments.names) - set(support.REFERENCE_OPTIONS)
+    unknown_names = set(arguments.names) - set(names)
     if unknown_names:
         parser.error(f"unknown references: {sorted(unknown_names)}")
-    if AtomicDataPath() is None:
+    selected_names = arguments.names or names
+    if AtomicDataPath() is None and set(selected_names) - {TEN_GROUP}:
         parser.error(f"the atomic database {settings.ATOMIC_DATA_PATH} does not exist")
-    for name in arguments.names or support.REFERENCE_OPTIONS:
-        MakeReference(name, arguments.packet_factor)
+    for name in selected_names:
+        if name == TEN_GROUP:
+            MakeTenGroupReference()
+        else:
+            MakeReference(name, arguments.packet_factor)
 
 if __name__ == "__main__":
     Main()
