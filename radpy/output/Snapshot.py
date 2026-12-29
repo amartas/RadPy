@@ -65,9 +65,14 @@ class Snapshot:
             # A field that an operator made after the first call has NaN (or
             # zero for integers) in the rows before
             fill = np.nan if np.issubdtype(row.dtype, np.floating) else 0
+            # Each row is one chunk.  HDF5 compresses a full chunk again when
+            # a part of it changes, and the automatic chunks of h5py contain
+            # many rows, so each call would compress the rows before it again.
+            # A row with one value or no values uses the automatic chunks
+            chunks = (1,) + row.shape if row.size > 1 else True
             dataset = file.create_dataset(name, shape=(n_rows,) + row.shape,
                                           maxshape=(None,) + row.shape, dtype=row.dtype,
-                                          fillvalue=fill, chunks=True, compression="gzip")
+                                          fillvalue=fill, chunks=chunks, compression="gzip")
             for key, value in (attributes or {}).items():
                 dataset.attrs[key] = value
         dataset = file[name]
