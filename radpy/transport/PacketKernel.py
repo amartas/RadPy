@@ -14,7 +14,7 @@ BORDER_CODES = {"open": 0, "absorb": 1, "reflect": 2}
 # - an axis
 # - an azimuth face of a mesh with a full circle of azimuth cells
 BORDER_NONE = 3
-# Largest number of faces of a cell
+# Largest number of faces that can be a border of the mesh
 N_FACES = 6
 # Largest number of bytes in one row of a packet field (three 64-bit floats)
 _ROW_BYTES = 24

@@ -47,13 +47,18 @@ enum {
                                      cell is the neighbor of the first */
 };
 
-/* Largest number of faces of a cell.  The face numbers are:
+/* Largest number of faces that can be a border of the mesh.  The face numbers of the
+   spherical meshes are:
    - 0: inner sphere
    - 1: outer sphere
    - 2: cone at the smaller polar angle
    - 3: cone at the larger polar angle
    - 4: half-plane at the smaller azimuth
-   - 5: half-plane at the larger azimuth */
+   - 5: half-plane at the larger azimuth
+   The border faces of a Voronoi mesh are the walls of its box:
+   - 0 and 1: walls at the smaller and the larger x
+   - 2 and 3: walls at the smaller and the larger y
+   - 4 and 5: walls at the smaller and the larger z */
 #define TRANSPORT_N_FACES 6
 
 #ifdef __cplusplus

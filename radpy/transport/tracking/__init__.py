@@ -1,5 +1,6 @@
-from . import Spherical_1D, Spherical_2D, Spherical_3D
+from . import Spherical_1D, Spherical_2D, Spherical_3D, Voronoi_3D
 from ...mesh.spherical import Spherical1D, Spherical2D, Spherical3D
+from ...mesh.voronoi import Voronoi3D
 
 # A tracking module holds the code of the packet transport that is specific
 # to one mesh class.  It supplies:
@@ -33,3 +34,4 @@ def TrackerFor(mesh):
 Register(Spherical1D, Spherical_1D)
 Register(Spherical2D, Spherical_2D)
 Register(Spherical3D, Spherical_3D)
+Register(Voronoi3D, Voronoi_3D)

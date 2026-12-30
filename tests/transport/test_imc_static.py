@@ -1,5 +1,6 @@
 import math
 import numpy as np
+import pytest
 import torch as tch
 import radpy as rp
 from radpy import constants as cst
@@ -9,42 +10,62 @@ from radpy.transport.IMC import Kernel
 from radpy.transport.IMC import KleinNishina as kn
 from radpy.utils import Planck as plk
 from radpy.utils import Sampling
-from tests.support import (GraySphere, UniformPackets, SimWithPackets, OutputPath,
-                           AnalyticPulseEnergyDensity, needs_library)
+from tests.reference.support import LoadExample
+from tests.support import (GrayMesh, GraySphere, ShellPackets, UniformPackets, SimWithPackets,
+                           OutputPath, AnalyticPulseEnergyDensity, needs_library)
 
 # Phase 3 gate 2: the static analytic tests
 
 pytestmark = needs_library
 
-# A gray pulse diffuses in a static sphere with pure scattering.  The
+def _ShellMesh(mesh_class, r_borders):
+    """
+    A static mesh with the given shells, and its number of cells in each
+    shell.  The Voronoi mesh has one more layer of cells, which is outside of
+    the last shell.
+    """
+    phi_borders = np.linspace(0.0, math.pi, 5)
+    if mesh_class == "1D":
+        return rp.mesh.Spherical1D(r_borders), 1
+    if mesh_class == "2D":
+        return rp.mesh.Spherical2D(r_borders, phi_borders), 4
+    if mesh_class == "3D":
+        return rp.mesh.Spherical3D(r_borders, phi_borders,
+                                   np.linspace(0.0, 2.0 * math.pi, 7)), 4 * 6
+    n_per_shell = 48
+    half_width = 1.1 * r_borders[-1]
+    return rp.mesh.Voronoi3D(LoadExample().ShellCellCenters(r_borders, n_per_shell),
+                             [[-half_width, half_width]] * 3), n_per_shell
+
+# A gray pulse diffuses in a static medium with pure scattering.  The
 # radiation temperature profile agrees with the solution of the diffusion
-# equation
-def test_diffusing_pulse():
-    n_cells, cell_width, alpha_scat = 200, 0.5, 1.0
+# equation on each mesh
+@pytest.mark.parametrize("mesh_class", ["1D", "2D", "3D", "Voronoi"])
+def test_diffusing_pulse(mesh_class):
+    n_shells, shell_width, alpha_scat = 200, 0.5, 1.0
     E_pulse, dt, n_steps, n_packets = 1.0e4, 5.0e-10, 20, 1000000
-    r_shell = 4.5 * cell_width
+    r_shell = 4.5 * shell_width
     compare_steps = (8, 12, 16, 20)
-    mesh, _ = GraySphere(n_cells=n_cells, r_outer=n_cells * cell_width, kappa_scat=alpha_scat,
-                         density=1.0, T_gas=1.0e3, n_bins=40)
-    packets = Packets(n_packets, device=mesh.device)
-    packets.X = Sampling.IsotropicDirections(n_packets, device=mesh.device) * r_shell
-    packets.D = Sampling.IsotropicDirections(n_packets, device=mesh.device)
-    packets.nu = float(mesh.spectrum.nu[20])
-    packets.E = E_pulse / n_packets
-    packets.idx = 4
-    packets.tau_remaining = Sampling.SampleOpticalDepth(n_packets, device=mesh.device)
-    packets.t_remaining = dt
-    sim = SimWithPackets(mesh, packets)
+    r_borders = np.linspace(0.0, n_shells * shell_width, n_shells + 1)
+    mesh, n_per_shell = _ShellMesh(mesh_class, r_borders)
+    GrayMesh(mesh, kappa_scat=alpha_scat, density=1.0, T_gas=1.0e3, n_bins=40)
+    sim = SimWithPackets(mesh, ShellPackets(mesh, n_packets, r_shell, E_pulse,
+                                            mesh.spectrum.nu[20], dt))
     imc = rp.transport.IMC(n_packets={})
-    r_borders = mesh.geometry.r_borders.cpu().numpy()
-    volume = mesh.geometry.volume.cpu().numpy()
+    volume = 4.0 / 3.0 * math.pi * np.diff(r_borders ** 3)
+    # One row for each shell
+    cells_of_shell = tch.arange(n_shells * n_per_shell, device=mesh.device).view(n_shells, -1)
+    cell_volume = mesh.geometry.volume[cells_of_shell]
     diffusion_coefficient = cst.c_light / (3.0 * alpha_scat)
     profiles = {}
     for step in range(1, n_steps + 1):
         imc(sim, dt)
         mesh.Advance(dt)
         if step in compare_steps:
-            profiles[step] = mesh.radiation.T_rad.cpu().numpy().copy()
+            # The temperature of the mean energy density of each shell
+            T_rad_fourth = ((mesh.radiation.T_rad[cells_of_shell] ** 4 * cell_volume).sum(dim=1)
+                            / cell_volume.sum(dim=1))
+            profiles[step] = (T_rad_fourth ** 0.25).cpu().numpy()
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -67,9 +88,10 @@ def test_diffusing_pulse():
     axis.set_ylabel(r"$T_\mathrm{rad}$ [K]", fontsize=16)
     axis.legend(fontsize=14)
     axis.tick_params(which="both", labelsize=14)
-    figure.savefig(OutputPath("diffusing_pulse.png"), dpi=300)
+    path = OutputPath(f"diffusing_pulse_{mesh_class}.png")
+    figure.savefig(path, dpi=300)
     plt.close(figure)
-    print(f"mean relative errors: {mean_errors}, plot: {OutputPath('diffusing_pulse.pdf')}")
+    print(f"{mesh_class} mean relative errors: {mean_errors}, plot: {path}")
     assert all(error <= 0.05 for error in mean_errors.values())
 
 # A static gray sphere with reflecting walls comes to radiative equilibrium.

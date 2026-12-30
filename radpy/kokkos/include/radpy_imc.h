@@ -24,7 +24,18 @@ enum {
        - geometry_size_0: number of shells
        - geometry_size_1: number of cones
        - geometry_size_2: number of azimuth cells */
-    IMC_GEOMETRY_SPHERICAL_3D = 2
+    IMC_GEOMETRY_SPHERICAL_3D = 2,
+    /* The faces of all cells are in one list, in the sequence of the cells.  The two
+       arrays of integers are 64-bit floats, which hold these integers exactly.
+       - geometry_values_0: (n_faces, 4) plane of each face.  The first three numbers are
+         a normal that points out of the cell, and the last number is the dot product of
+         the normal with a point of the plane
+       - geometry_values_1: (n_cells + 1) first face of each cell
+       - geometry_values_2: (n_faces) cell behind each face, or -1 - (number of the border
+         face) for a wall of the box
+       - geometry_size_0: number of cells
+       - geometry_size_1: number of faces */
+    IMC_GEOMETRY_VORONOI_3D = 3
 };
 
 /* Index and weight sums for the random selection of one item of a segment, with a

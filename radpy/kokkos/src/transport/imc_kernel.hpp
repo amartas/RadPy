@@ -255,7 +255,9 @@ struct Substep {
         double distance_face;
         int32_t face;
         int32_t neighbor;
-        if constexpr (GEOMETRY == IMC_GEOMETRY_SPHERICAL_3D) {
+        if constexpr (GEOMETRY == IMC_GEOMETRY_VORONOI_3D) {
+            voronoi_3d_exit(tables, Xx, Xy, Xz, Dx, Dy, Dz, cell, distance_face, face, neighbor);
+        } else if constexpr (GEOMETRY == IMC_GEOMETRY_SPHERICAL_3D) {
             spherical_3d_distance(tables, Xx, Xy, Xz, Dx, Dy, Dz, cell, distance_face, face);
             neighbor = spherical_3d_neighbor(tables, (int32_t)cell, face);
         } else if constexpr (GEOMETRY == IMC_GEOMETRY_SPHERICAL_2D) {
@@ -490,14 +492,12 @@ struct Substep {
                 double radius = Kokkos::sqrt(dot3(Xx, Xy, Xz, Xx, Xy, Xz));
                 radius = radius > 1e-30 ? radius : 1e-30;
                 double normal_x, normal_y, normal_z;
-                spherical_normal(Xx, Xy, Xz, face, normal_x, normal_y, normal_z);
+                border_normal<GEOMETRY>(Xx, Xy, Xz, face, normal_x, normal_y, normal_z);
                 const double D_dot_normal = dot3(Dx, Dy, Dz, normal_x, normal_y, normal_z);
-                // The normal of the inner sphere points into the cell.  A
-                // packet that already moves into the cell keeps its direction:
-                // this occurs when the step after a reflection was too small
-                // to put the packet back into its cell
-                const double D_dot_outward = (face == 0) ? -D_dot_normal : D_dot_normal;
-                if (condition == TRANSPORT_BORDER_REFLECT && D_dot_outward > 0.0) {
+                // A packet that already moves into the cell keeps its
+                // direction: this occurs when the step after a reflection was
+                // too small to put the packet back into its cell
+                if (condition == TRANSPORT_BORDER_REFLECT && D_dot_normal > 0.0) {
                     Dx = Dx - 2.0 * D_dot_normal * normal_x;
                     Dy = Dy - 2.0 * D_dot_normal * normal_y;
                     Dz = Dz - 2.0 * D_dot_normal * normal_z;

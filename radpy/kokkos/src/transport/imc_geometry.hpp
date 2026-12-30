@@ -10,13 +10,19 @@
 // - the neighbor of a cell
 // - the normal of a face
 //
-// The face numbers are:
+// The face numbers of the spherical meshes are:
 // - 0: inner sphere
 // - 1: outer sphere
 // - 2: cone at the smaller polar angle
 // - 3: cone at the larger polar angle
 // - 4: half-plane at the smaller azimuth
 // - 5: half-plane at the larger azimuth
+//
+// A cell of a Voronoi mesh can have any number of faces.  Only the walls of
+// the box have face numbers:
+// - 0 and 1: walls at the smaller and the larger x
+// - 2 and 3: walls at the smaller and the larger y
+// - 4 and 5: walls at the smaller and the larger z
 
 namespace radpy {
 
@@ -307,6 +313,63 @@ KOKKOS_INLINE_FUNCTION void spherical_normal(double Xx, double Xy, double Xz, in
     nx = is_radial ? Xx / radius : (is_polar ? polar_x : azimuth_x);
     ny = is_radial ? Xy / radius : (is_polar ? polar_y : azimuth_y);
     nz = is_radial ? Xz / radius : (is_polar ? polar_z : 0.0);
+}
+
+// Voronoi 3D mesh
+
+// The face through which the ray (X, D) leaves the cell, and the cell behind
+// that face.  For a wall of the box, neighbor is -1 and face is the number
+// of the wall.  For each other face, face has no meaning and is zero.
+//
+// A Voronoi cell is convex.  The ray thus leaves it through the nearest plane
+// that the ray goes to from the inner side.  Rounding can put a packet a
+// small distance behind a face of its cell.  The distance to that face is
+// then zero, and the packet goes to the neighbor cell.  This cannot repeat
+// without end: the normal of a face is the vector between the centers of the
+// two cells, so each crossing goes to a cell center that is farther along D
+KOKKOS_INLINE_FUNCTION void voronoi_3d_exit(const ImcTables &tables, double Xx, double Xy,
+                                            double Xz, double Dx, double Dy, double Dz,
+                                            int64_t cell, double &distance, int32_t &face,
+                                            int32_t &neighbor) {
+    const int64_t face_start = (int64_t)tables.geometry_values_1[cell];
+    const int64_t face_stop = (int64_t)tables.geometry_values_1[cell + 1];
+    int64_t exit_face = face_start;
+    distance = kInfinity;
+    for (int64_t cell_face = face_start; cell_face < face_stop; ++cell_face) {
+        const double *plane = tables.geometry_values_0 + 4 * cell_face;
+        const double D_dot_normal = dot3(Dx, Dy, Dz, plane[0], plane[1], plane[2]);
+        if (D_dot_normal > 0.0) {
+            const double gap = plane[3] - dot3(Xx, Xy, Xz, plane[0], plane[1], plane[2]);
+            const double distance_plane = gap > 0.0 ? gap / D_dot_normal : 0.0;
+            if (distance_plane < distance) {
+                distance = distance_plane;
+                exit_face = cell_face;
+            }
+        }
+    }
+    const int64_t behind = (int64_t)tables.geometry_values_2[exit_face];
+    neighbor = behind >= 0 ? (int32_t)behind : -1;
+    face = behind >= 0 ? 0 : (int32_t)(-1 - behind);
+}
+
+// Unit normal of a border face at the position X, out of the mesh
+template <int32_t GEOMETRY>
+KOKKOS_INLINE_FUNCTION void border_normal(double Xx, double Xy, double Xz, int32_t face,
+                                          double &nx, double &ny, double &nz) {
+    if constexpr (GEOMETRY == IMC_GEOMETRY_VORONOI_3D) {
+        const int32_t axis = face / 2;
+        const double sign = (face % 2 == 1) ? 1.0 : -1.0;
+        nx = axis == 0 ? sign : 0.0;
+        ny = axis == 1 ? sign : 0.0;
+        nz = axis == 2 ? sign : 0.0;
+    } else {
+        spherical_normal(Xx, Xy, Xz, face, nx, ny, nz);
+        // The radial unit vector at the inner sphere points into the mesh
+        const double sign = face == 0 ? -1.0 : 1.0;
+        nx = sign * nx;
+        ny = sign * ny;
+        nz = sign * nz;
+    }
 }
 
 } // namespace radpy

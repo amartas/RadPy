@@ -6,14 +6,18 @@ from tests.reference import compare, support
 # The spectra and the light curve of examples/SN_Ia on the toy01 model must
 # agree with the reference spectra (make_reference.py), which are RadPy runs
 # with many more packets.  The model has spherical symmetry, so the runs on
-# the 2D mesh and the 3D mesh have the reference of the 1D mesh.  The run
-# with the HMC operator has the reference of the IMC run.
+# the 2D mesh, the 3D mesh, and the Voronoi mesh have the reference of the 1D
+# mesh.  The run with the HMC operator has the reference of the IMC run.
 
 pytestmark = [needs_library, needs_atomic_data, pytest.mark.reference, pytest.mark.slow]
 
 N_PHI_2D = 8
 # The 3D mesh has cones that are not planes and half-planes at four azimuths
 N_PHI_3D, N_THETA_3D = 3, 4
+# The shells of the Voronoi mesh have flat faces.  With this number of faces
+# in each shell, the radius of a shell is constant to 1.4 percent (the
+# standard deviation across all directions)
+N_PER_SHELL_VORONOI = 48
 
 # The 1D runs have this number of packets as a multiple of the default number
 # of the example.  With the default number, some outer cells have no packets
@@ -33,6 +37,9 @@ RUNS = {
     "radeq_3d": ("radeq", 6, dict(
         mesh_class="3D", n_phi=N_PHI_3D, n_theta=N_THETA_3D,
         packets_per_day=N_PHI_3D * N_THETA_3D * support.PACKETS_PER_DAY)),
+    "radeq_voronoi": ("radeq", 8, dict(
+        mesh_class="Voronoi", n_per_shell=N_PER_SHELL_VORONOI,
+        packets_per_day=0.5 * N_PER_SHELL_VORONOI * support.PACKETS_PER_DAY)),
     "radeq_hmc": ("radeq", 7, dict(hmc=True, tau_ddmc=20.0, tau_spatial=40.0, **PACKETS_1D)),
 }
 # The comparison of a run starts at this time [d].  Before it, the HMC run
@@ -40,6 +47,11 @@ RUNS = {
 # part of the ejecta, and a packet has no exact position in a cell of the
 # region (docs/hybrid_transport.md, section 8)
 FIRST_DAY = {"radeq_hmc": 20.0}
+# The comparison of the light curve stops at this time [d].  The run ends at
+# the mesh time of 100 days, and packets that are between the model and a
+# corner of the box at that time do not escape.  Such a packet has an
+# observer time of 74 days or more
+LAST_DAY = {"radeq_voronoi": 70.0}
 # The statistics use the values above this fraction of the largest value.
 # Below it, few packets carry the luminosity
 SIGNAL_FRACTION = 0.05
@@ -74,7 +86,9 @@ def test_light_curve(runs):
                                   run["time"] / support.DAY, reference["L_bol"],
                                   run["L_bol"], PLOT_LABELS)
     # The signal limit comes from the full curve of the reference
-    in_range = ((run["time"] / support.DAY >= FIRST_DAY.get(name, 0.0))
+    time_days = run["time"] / support.DAY
+    in_range = ((time_days >= FIRST_DAY.get(name, 0.0))
+                & (time_days <= LAST_DAY.get(name, np.inf))
                 & (reference["L_bol"] > SIGNAL_FRACTION * reference["L_bol"].max()))
     rms, offset = compare.RelativeDifference(run["L_bol"][in_range],
                                              reference["L_bol"][in_range], 0.0)

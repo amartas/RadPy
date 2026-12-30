@@ -76,6 +76,10 @@ static void dispatch_substep(const ExecSpace &exec, const ImcTables &tables,
         dispatch_gamma<false, IMC_GEOMETRY_SPHERICAL_3D>(exec, tables, packets, n_packets, seed,
                                                          supplied_random);
         break;
+    case IMC_GEOMETRY_VORONOI_3D:
+        dispatch_gamma<false, IMC_GEOMETRY_VORONOI_3D>(exec, tables, packets, n_packets, seed,
+                                                       supplied_random);
+        break;
     default:
         throw std::runtime_error("The IMC kernel has no code for this mesh class.");
     }

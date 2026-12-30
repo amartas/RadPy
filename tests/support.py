@@ -83,6 +83,19 @@ def GraySphere(n_cells=20, r_outer=1.0, r_inner=0.0, kappa_abs=0.0, kappa_scat=0
         mesh = rp.mesh.Spherical1D(r_borders, flow=flow, t=t)
     else:
         mesh = rp.mesh.Spherical2D(r_borders, phi_borders, flow=flow, t=t)
+    return mesh, GrayMesh(mesh, kappa_abs, kappa_scat, density, T_gas, n_bins, nu_min, nu_max)
+
+def GrayMesh(mesh, kappa_abs=0.0, kappa_scat=0.0, density=1.0, T_gas=1.0e4, n_bins=20,
+             nu_min=1e13, nu_max=1e16):
+    """
+    Give a mesh a uniform gas with a gray opacity, and compute its opacity
+    fields.
+
+    Returns
+    -------
+    opacity : TotalOpacity
+    """
+    import radpy as rp
     mesh.AttachSpectrum(rp.SpectrumGrid(nu_min, nu_max, n_bins))
     mesh.Require([rp.fields.DENSITY, rp.fields.T_GAS])
     mesh.gas.density = density
@@ -90,7 +103,7 @@ def GraySphere(n_cells=20, r_outer=1.0, r_inner=0.0, kappa_abs=0.0, kappa_scat=0
     opacity = rp.opacity.TotalOpacity([rp.opacity.Gray(kappa_abs=kappa_abs,
                                                        kappa_scat=kappa_scat)])
     opacity(mesh)
-    return mesh, opacity
+    return opacity
 
 def UniformPackets(mesh, n_packets, E_total, nu, dt, direction="isotropic"):
     """
