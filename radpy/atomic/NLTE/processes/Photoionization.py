@@ -1,3 +1,4 @@
+import copy
 import math
 import torch as tch
 from .... import constants as cst
@@ -33,6 +34,12 @@ class ScaledTable:
         self.n_rows, self.n_columns = int(n_rows), int(n_columns)
         self.rows = tch.zeros((self.n_rows, self.n_columns), device=device, dtype=tch.float32)
         self.scale = tch.ones((self.n_rows,), device=device, dtype=dtype)
+
+    def To(self, device):
+        """The same table on a different device."""
+        table = copy.copy(self)
+        table.rows, table.scale = self.rows.to(device), self.scale.to(device)
+        return table
 
     def Put(self, row_slice, values):
         """Store the 64-bit values (n, n_columns) of the rows `row_slice`."""

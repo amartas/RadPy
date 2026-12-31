@@ -1,4 +1,5 @@
 import dataclasses
+import weakref
 import torch as tch
 
 class MeshMirror:
@@ -36,6 +37,9 @@ class DeviceMirrors:
     finds a change from the version counter that torch keeps for each
     tensor, so a field that an operator did not write since the last
     transport step is not copied again.
+
+    The mirrors do not keep a source tensor alive.  The transport makes some
+    tables again in each step, and the copies of the old tables are deleted.
     """
 
     def __init__(self):
@@ -48,10 +52,13 @@ class DeviceMirrors:
             return tensor
         key = (id(tensor), device)
         entry = self._copies.get(key)
-        if entry is not None and entry[0] is tensor and entry[1] == tensor._version:
+        if entry is not None and entry[0]() is tensor and entry[1] == tensor._version:
             return entry[2]
+        # Delete the copies whose source tensor does not exist any more
+        self._copies = {key_old: entry for key_old, entry in self._copies.items()
+                        if entry[0]() is not None}
         copy = tensor.to(device)
-        self._copies[key] = (tensor, tensor._version, copy)
+        self._copies[key] = (weakref.ref(tensor), tensor._version, copy)
         return copy
 
     def Mesh(self, mesh, device):

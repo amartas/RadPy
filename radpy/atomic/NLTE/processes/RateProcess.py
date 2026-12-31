@@ -46,9 +46,14 @@ class RateProcess:
     name : str
     reads : tuple of FieldSpec
         The fields of the mesh that the process reads.
+    home : RateProcess or None
+        For a copy of a process on an additional device, this is the process on
+        the home device of the mesh.  Its tables are complete before the copy
+        makes its own, so the copy can take a table that needs much time.
     """
     name = "process"
     reads = ()
+    home = None
 
     def Prepare(self, layout, mesh):
         """

@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 import logging
 import h5py
 import numpy as np
@@ -220,6 +220,11 @@ class AtomicData:
         cumulative = tch.zeros_like(potential)
         cumulative[:, 1:] = tch.cumsum(potential[:, :-1], dim=-1)
         return cumulative
+
+    def To(self, device):
+        """The same atomic data on a different device."""
+        return replace(self, **{field.name: getattr(self, field.name).to(device)
+                                for field in fields(self)})
 
     def CheckDevice(self, target):
         if target.device != self.device:

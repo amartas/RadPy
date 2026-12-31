@@ -1,10 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor
+import copy
 import logging
 import math
 import torch as tch
 from ... import settings as stg
 from ...Operator import Operator
+from ...kokkos import Library
 from ...mesh import StandardFields as fld
-from ...mesh.Blocks import CellsPerBlock
+from ...mesh.Blocks import BlockMirror, CellsPerBlock
 from ...utils.root_solving import RootReport, ReportRootSolve, SecantBracket
 from ..LTE import LTE, N_E_FLOOR
 from ..Occupation import OccupationProbability
@@ -26,6 +29,12 @@ _STEP_MIN = 0.125
 # Smallest first step of the n_e root solve in ln(n_e), so the second point
 # is different from the first point
 _FIRST_STEP_MIN = 1.0e-12
+
+# Smallest number of blocks for each device.  The number of Newton steps is
+# different from cell to cell, so the devices need different times for their
+# blocks.  With more blocks than devices, a device that completes its block
+# takes the next one
+_BLOCKS_PER_DEVICE = 4
 
 def _FixedPointStep(residual_start):
     """
@@ -111,6 +120,14 @@ class NLTE(Operator):
     saha_extra_stage : bool
         Permit one bare stage above the last ion of each element in the
         data, as in the LTE operator.
+    devices : list of torch devices, optional
+        The devices that solve the blocks of cells at the same time.  The
+        first device must be the home device of the mesh.  The default is the
+        home device only.  The objects in `processes` compute the blocks of
+        the home device, and each other device has copies of them.  Thus a
+        diagnostic of a process, for example
+        NonthermalRates.last_block_rates, has the blocks of the home device
+        only.
 
     Notes
     -----
@@ -145,8 +162,7 @@ class NLTE(Operator):
 
     def __init__(self, atomic_data, processes=None, fixed_n_e=False, n_e_max_iter=80,
                  n_e_xtol=1e-8, n_rounds=6, n_escape_passes=12, population_tolerance=1e-6,
-                 charge_tolerance_factor=10.0, saha_extra_stage=False):
-        self.atomic_data = atomic_data
+                 charge_tolerance_factor=10.0, saha_extra_stage=False, devices=None):
         self.processes = ([CollisionalRates(), RadiativeRates()] if processes is None
                           else list(processes))
         self.fixed_n_e = bool(fixed_n_e)
@@ -156,10 +172,35 @@ class NLTE(Operator):
         self.n_escape_passes = int(n_escape_passes)
         self.population_tolerance = float(population_tolerance)
         self.charge_tolerance_factor = float(charge_tolerance_factor)
+        self.saha_extra_stage = bool(saha_extra_stage)
+        self.last_report = None
+        self.last_n_passes = 0
+        self.last_n_failed_cells = 0
+        self._has_reported_no_solution = False
+        self.devices = [tch.device(device) for device in devices or [atomic_data.device]]
+        if self.devices[0] != atomic_data.device:
+            raise ValueError(f"The first device must be the device of the atomic data "
+                             f"({atomic_data.device}), but it is {self.devices[0]}.")
+        self._MakeTables(atomic_data)
+        # One more operator for each additional device.  Each operator has its
+        # own tables and its own processes, so the host threads share no state
+        self.workers = []
+        for device in self.devices[1:]:
+            worker = copy.copy(self)
+            worker.processes = [copy.copy(process) for process in self.processes]
+            for process, home in zip(worker.processes, self.processes):
+                process.home = home
+            worker._MakeTables(atomic_data.To(device))
+            self.workers.append(worker)
+        self.streams = [None] + [tch.cuda.Stream(device=device) for device in self.devices[1:]]
+
+    def _MakeTables(self, atomic_data):
+        """Make the tables of the operator on the device of the atomic data."""
+        self.atomic_data = atomic_data
         # The LTE operator supplies the tables of the ion stages and the
         # start populations
-        self.lte = LTE(atomic_data, n_e_max_iter=n_e_max_iter, n_e_xtol=n_e_xtol,
-                       saha_extra_stage=saha_extra_stage)
+        self.lte = LTE(atomic_data, n_e_max_iter=self.n_e_max_iter, n_e_xtol=self.n_e_xtol,
+                       saha_extra_stage=self.saha_extra_stage)
         self.occupation_probability = OccupationProbability(atomic_data)
         self.layout = Layout(atomic_data, self.lte.stage_ions, self.lte.stage_allowed)
         reads = [fld.T_GAS, fld.DENSITY, fld.MASS_FRACTION]
@@ -169,10 +210,6 @@ class NLTE(Operator):
         data = atomic_data
         self.level_element = data.ion_element[data.level_ion].contiguous()
         self.element_charge = data.elements[self.layout.element_column].to(stg.DTYPE)
-        self.last_report = None
-        self.last_n_passes = 0
-        self.last_n_failed_cells = 0
-        self._has_reported_no_solution = False
 
     def Prepare(self, mesh):
         self.atomic_data.CheckDevice(mesh)
@@ -206,12 +243,9 @@ class NLTE(Operator):
         -------
         None
         """
-        self.Prepare(mesh)
-        reports = []
-        self.last_n_passes = 0
-        self.last_n_failed_cells = 0
-        for block in mesh.Blocks(CellsPerBlock(mesh, self.BytesPerCell(mesh))):
-            reports.append(self.Compute(block))
+        reports = self.ComputeBlocks(mesh)
+        self.last_n_passes += sum(worker.last_n_passes for worker in self.workers)
+        self.last_n_failed_cells += sum(worker.last_n_failed_cells for worker in self.workers)
         self.last_report = reports
         if not self.fixed_n_e:
             ReportRootSolve("n_e (NLTE)", reports, self.n_e_max_iter, self.n_e_xtol)
@@ -225,6 +259,61 @@ class NLTE(Operator):
                      "solution.  These elements keep their trial populations.",
                      self.last_n_failed_cells, mesh.n_cells)
         self._has_reported_no_solution = self.last_n_failed_cells > 0
+
+    def ComputeBlocks(self, mesh):
+        """
+        Compute the populations of all cells in blocks.  With two or more
+        devices, one host thread for each device takes the next block that no
+        device has, until all blocks are complete.
+
+        Returns
+        -------
+        list of RootReport
+            One report for each block, in the sequence of the cells.
+        """
+        n_devices = len(self.devices)
+        workers = [self] + self.workers
+        targets = [mesh] + [BlockMirror(mesh, device) for device in self.devices[1:]]
+        for worker in workers:
+            worker.last_n_passes = worker.last_n_failed_cells = 0
+        # The first Prepare makes the fields of the mesh.  The first call of the
+        # library selects the device of the default Kokkos instance, so the two
+        # must not be in a thread of a different device
+        self.Prepare(mesh)
+        Library.Lib(mesh.device)
+        tch.cuda.synchronize(mesh.device)
+
+        def OnDevice(k, Function):
+            with tch.cuda.stream(self.streams[k]):
+                result = Function(workers[k], targets[k])
+                if k > 0:
+                    self.streams[k].synchronize()
+            return result
+
+        with ThreadPoolExecutor(max(1, n_devices - 1)) as pool:
+            def OnAllDevices(Function):
+                futures = [pool.submit(OnDevice, k, Function) for k in range(1, n_devices)]
+                return [OnDevice(0, Function)] + [future.result() for future in futures]
+
+            OnAllDevices(lambda worker, target: worker.Prepare(target))
+            n_cells_per_block = min(CellsPerBlock(target, worker.BytesPerCell(target))
+                                    for worker, target in zip(workers, targets))
+            if n_devices > 1:
+                n_cells_per_block = min(n_cells_per_block, max(1, math.ceil(
+                    mesh.n_cells / (_BLOCKS_PER_DEVICE * n_devices))))
+            cell_starts = range(mesh.cell_start, mesh.cell_stop, n_cells_per_block)
+            reports = [None] * len(cell_starts)
+            remaining = iter(range(len(cell_starts)))
+
+            # Each device takes the next block that no device has.  The step of
+            # an iterator is one operation for the host threads
+            def ComputeRemaining(worker, target):
+                blocks = list(target.Blocks(n_cells_per_block))
+                for position in remaining:
+                    reports[position] = worker.Compute(blocks[position])
+
+            OnAllDevices(ComputeRemaining)
+        return reports
 
     def StartState(self, block, n_element):
         """

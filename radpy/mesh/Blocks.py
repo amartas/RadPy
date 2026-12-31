@@ -103,6 +103,54 @@ class Block:
         for cell_start in range(self.cell_start, self.cell_stop, size):
             yield Block(self.root_mesh, cell_start, min(self.cell_stop, cell_start + size))
 
+class MirrorGroup:
+    """
+    One field group of a BlockMirror.  A read copies the rows of the block to
+    the device of the mirror, and a write copies the value to the mesh.
+    """
+
+    def __init__(self, group, device):
+        object.__setattr__(self, "_group", group)
+        object.__setattr__(self, "_device", device)
+
+    def __getattr__(self, name):
+        return getattr(self._group, name).to(self._device)
+
+    def __setattr__(self, name, value):
+        if isinstance(value, tch.Tensor):
+            value = value.to(self._group._store.device)
+        setattr(self._group, name, value)
+
+class BlockMirror(Block):
+    """
+    View of the cells of a mesh or a block for the work on a different
+    device.
+
+    The fields stay on the home device of the mesh.  Each read gives a copy
+    on `device`, so code must assign a field to change it and must not write
+    into the tensor of a read.  The geometry has no copy.
+    """
+
+    def __init__(self, target, device):
+        super().__init__(target.root_mesh, target.cell_start, target.cell_stop)
+        self._device = tch.device(device)
+
+    @property
+    def device(self):
+        return self._device
+
+    @property
+    def spectrum(self):
+        spectrum = self.root_mesh.spectrum
+        return None if spectrum is None else spectrum.To(self._device)
+
+    def __getattr__(self, name):
+        return MirrorGroup(super().__getattr__(name), self.__dict__["_device"])
+
+    def Blocks(self, n_cells_per_block=None):
+        for block in super().Blocks(n_cells_per_block):
+            yield BlockMirror(block, self._device)
+
 def FreeMemory(device):
     """
     Bytes of memory that torch can use on `device`: the free memory of the

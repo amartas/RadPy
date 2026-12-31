@@ -103,7 +103,7 @@ class RadiativeRates(RateProcess):
             else:
                 table_position = tch.full((layout.atomic_data.n_lines,), -1,
                                           device=layout.device, dtype=tch.long)
-                table_position[line_table.atomic_line] = tch.arange(
+                table_position[line_table.atomic_line.to(layout.device)] = tch.arange(
                     line_table.n_lines, device=layout.device)
                 column = table_position[atomic_line]
             self.line_J_column = column.to(tch.int32).contiguous()
@@ -148,16 +148,22 @@ class RadiativeRates(RateProcess):
         self.level_weight = data.level_weight[level]
         self.parent_weight = layout.state_parent_weight[state]
         table = data.level_bound_free_table[level]
-        self.photoionization_weights = PhotoionizationWeights(
-            data, table, self.nu_threshold, spectrum, self.cross_section_dln_nu)
+        if self.home is None:
+            self.photoionization_weights = PhotoionizationWeights(
+                data, table, self.nu_threshold, spectrum, self.cross_section_dln_nu)
+        else:
+            self.photoionization_weights = self.home.photoionization_weights.To(device)
         n_T = int(round((self.recombination_log10_T_max - self.recombination_log10_T_min)
                         / self.recombination_log10_T_step)) + 1
         self.recombination_log10_T = (
             self.recombination_log10_T_min + self.recombination_log10_T_step
             * tch.arange(n_T, device=device, dtype=self.nu_threshold.dtype))
-        self.recombination_coefficient = RecombinationCoefficients(
-            data, table, self.nu_threshold, self.level_weight, self.parent_weight,
-            self.recombination_log10_T, self.cross_section_dln_nu, self.recombination_x_max)
+        if self.home is None:
+            self.recombination_coefficient = RecombinationCoefficients(
+                data, table, self.nu_threshold, self.level_weight, self.parent_weight,
+                self.recombination_log10_T, self.cross_section_dln_nu, self.recombination_x_max)
+        else:
+            self.recombination_coefficient = self.home.recombination_coefficient.to(device)
 
     def BytesPerCell(self, layout, mesh):
         n_bound_free = int((layout.state_parent >= 0).sum()) if self.bound_free else 0
