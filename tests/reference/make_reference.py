@@ -1,7 +1,7 @@
 """
 Write the reference files of the tests in this directory.
 
-A reference of the Type Ia supernova tests is a run of the example with more
+A reference of the Type Ia supernova tests is a run of snia_run.py with more
 packets than a test run.  The reference of the ten-group outflow test is a run
 with the IMC operator.  Write a reference again only after a change that is
 intended to change its results.
@@ -42,7 +42,7 @@ def MakeReference(name, packet_factor):
                    thermal_packets_per_step=int(packet_factor
                                                 * support.THERMAL_PACKETS_PER_STEP))
     start = time.time()
-    run = support.RunExample(f"reference_{name}", seed=SEED, **options, **packets)
+    run = support.RunModel(f"reference_{name}", seed=SEED, **options, **packets)
     path = support.ReferencePath(name)
     WriteReference(run["spectrum_path"], path, dict(
         packets, seed=SEED, options=json.dumps(options),
@@ -72,7 +72,7 @@ def Main():
                         help=f"references to write, from {names} (default: all)")
     parser.add_argument("--packet-factor", type=float, default=20.0,
                         help="number of packets of a supernova reference as a multiple of "
-                             "the default number of the example (default: %(default)s)")
+                             "the default number of snia_run.py (default: %(default)s)")
     arguments = parser.parse_args()
     unknown_names = set(arguments.names) - set(names)
     if unknown_names:

@@ -3,7 +3,7 @@ import pytest
 from tests.support import needs_library, needs_atomic_data
 from tests.reference import compare, support
 
-# The spectra and the light curve of examples/SN_Ia on the toy01 model must
+# The spectra and the light curve of snia_run.py on the toy01 model must
 # agree with the reference spectra (make_reference.py), which are RadPy runs
 # with many more packets.  The model has spherical symmetry, so the runs on
 # the 2D mesh, the 3D mesh, and the Voronoi mesh have the reference of the 1D
@@ -20,7 +20,7 @@ N_PHI_3D, N_THETA_3D = 3, 4
 N_PER_SHELL_VORONOI = 48
 
 # The 1D runs have this number of packets as a multiple of the default number
-# of the example.  With the default number, some outer cells have no packets
+# of snia_run.py.  With the default number, some outer cells have no packets
 # at early times.  Such a cell gets T_min, and the light curve of the `lines`
 # run is then approximately 9 percent too low at 5.4 days
 PACKET_FACTOR_1D = 4
@@ -73,8 +73,8 @@ PLOT_LABELS = ("reference", "test run")
 def runs(request, pytestconfig):
     """The name of a test run, the test run, and its reference."""
     reference_name, seed, keywords = RUNS[request.param]
-    run = support.RunExample(f"snia_{request.param}", pytestconfig.getoption("--skip-run"),
-                             seed=seed, **support.REFERENCE_OPTIONS[reference_name], **keywords)
+    run = support.RunModel(f"snia_{request.param}", pytestconfig.getoption("--skip-run"),
+                           seed=seed, **support.REFERENCE_OPTIONS[reference_name], **keywords)
     reference = support.ReadRun(support.ReferencePath(reference_name))
     for key in ("time_edges", "nu_edges"):
         assert np.allclose(run[key], reference[key], rtol=1e-12)

@@ -10,7 +10,7 @@ from radpy.transport.IMC import Kernel
 from radpy.transport.IMC import KleinNishina as kn
 from radpy.utils import Planck as plk
 from radpy.utils import Sampling
-from tests.reference.support import LoadExample
+from tests.reference.snia_run import ShellCellCenters
 from tests.support import (GrayMesh, GraySphere, ShellPackets, UniformPackets, SimWithPackets,
                            OutputPath, AnalyticPulseEnergyDensity, needs_library)
 
@@ -34,7 +34,7 @@ def _ShellMesh(mesh_class, r_borders):
                                    np.linspace(0.0, 2.0 * math.pi, 7)), 4 * 6
     n_per_shell = 48
     half_width = 1.1 * r_borders[-1]
-    return rp.mesh.Voronoi3D(LoadExample().ShellCellCenters(r_borders, n_per_shell),
+    return rp.mesh.Voronoi3D(ShellCellCenters(r_borders, n_per_shell),
                              [[-half_width, half_width]] * 3), n_per_shell
 
 # A gray pulse diffuses in a static medium with pure scattering.  The

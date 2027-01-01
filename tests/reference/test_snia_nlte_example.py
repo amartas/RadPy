@@ -4,14 +4,14 @@ import pytest
 import torch as tch
 import radpy as rp
 from tests.support import needs_library, needs_atomic_data, AtomicDataPath
-from tests.reference.support import DAY, MODEL_PATH, LoadExample, OutputPath, RunExample
-from tests.reference import compare
+from tests.reference.support import DAY, MODEL_PATH, OutputPath, RunModel
+from tests.reference import compare, snia_nlte_run
 
-# The NLTE example (examples/SN_Ia_NLTE) on the SN Ia toy01 model, against
-# two runs of the LTE example with the same line options and different seeds.
+# The NLTE run (snia_nlte_run.py) of the SN Ia toy01 model, against
+# two LTE runs (snia_run.py) with the same line options and different seeds.
 # The two LTE runs give the Monte Carlo noise.  The test checks the results
-# that docs/examples.md gives for the example:
-# - The energy of the radioactive decay is the same in the two examples, so
+# that docs/examples.md gives for this run:
+# - The energy of the radioactive decay is the same with NLTE and LTE, so
 #   the radiated energy and the light curve agree.
 # - Early, the ejecta are dense and the populations are near to LTE.
 # - Later, the radiation keeps the outer ejecta ionized, where the LTE
@@ -45,11 +45,11 @@ def _WithState(run):
 def runs(pytestconfig):
     use_existing = pytestconfig.getoption("--skip-run")
     start = time.time()
-    nlte = _WithState(RunExample("snia_nlte", use_existing, example="SN_Ia_NLTE", seed=1))
-    print(f"NLTE example: {time.time() - start:.0f} s (with --skip-run: the time to read "
+    nlte = _WithState(RunModel("snia_nlte", use_existing, nlte=True, seed=1))
+    print(f"NLTE run: {time.time() - start:.0f} s (with --skip-run: the time to read "
           f"the files)")
-    lte = [_WithState(RunExample(f"snia_lines_damped_seed{seed}", use_existing, seed=seed,
-                                 **LINE_OPTIONS)) for seed in (1, 2)]
+    lte = [_WithState(RunModel(f"snia_lines_damped_seed{seed}", use_existing, seed=seed,
+                               **LINE_OPTIONS)) for seed in (1, 2)]
     return nlte, lte
 
 def _StateAt(run, day):
@@ -133,15 +133,13 @@ def test_plot_of_the_spectra(runs):
         assert float(L_nlte.sum()) > 0.0
     compare.SpectraPlot(OutputPath("snia_nlte_spectra.pdf"), spectra, PLOT_LABELS)
 
-# The example with the HMC operator.  This short run checks that the NLTE
+# The NLTE run with the HMC operator.  This short run checks that the NLTE
 # operator gets valid fields from the hybrid transport
 HMC_END_DAY = 2.5
 
-def test_example_runs_with_hmc():
-    result = LoadExample("SN_Ia_NLTE").Run(MODEL_PATH, AtomicDataPath(),
-                                           OutputPath("snia_nlte_hmc"),
-                                           t_end=HMC_END_DAY * DAY, hmc=True, seed=5,
-                                           verbose=False)
+def test_nlte_run_with_hmc():
+    result = snia_nlte_run.Run(MODEL_PATH, AtomicDataPath(), OutputPath("snia_nlte_hmc"),
+                               t_end=HMC_END_DAY * DAY, hmc=True, seed=5, verbose=False)
     sim, mesh = result["sim"], result["mesh"]
     assert abs(mesh.t / DAY - HMC_END_DAY) < 1e-9
     region = mesh.transport.diffusion_region

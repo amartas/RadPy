@@ -1,0 +1,308 @@
+"""
+Type Ia supernova in LTE for the reference tests, with options.
+
+The function Run is the run of examples/SN_Ia/run.py with more options:
+
+- the mesh class
+- the heat capacity of the gas
+- the line transport
+- the hybrid transport
+
+The tests in this directory and make_reference.py select these options.
+
+The model file is an HDF5 file with these datasets:
+
+- time [s]
+- r_0 and r_out (shell radii [cm])
+- ndens (number density [cm^-3])
+- Z and A (the isotopes)
+- composition (number fraction of each isotope at the time of the explosion)
+- temperature [K]
+"""
+import os
+import h5py
+import numpy as np
+import torch as tch
+import radpy as rp
+from radpy import constants as cst
+
+# Half of the width of the box of the Voronoi mesh, divided by the outer
+# radius of the model
+BOX_HALF_WIDTH = 1.1
+# Density of the cells outside of the model, divided by that of the last shell
+OUTSIDE_DENSITY_RATIO = 1e-10
+
+def ReadModel(path):
+    """
+    Read a model file.
+
+    Returns
+    -------
+    dict
+        The data of the model, with these keys:
+
+        - t
+        - r_borders
+        - Z
+        - A
+        - density [g cm^-3]
+        - mass_fraction (cells, isotopes)
+        - T_gas
+    """
+    with h5py.File(path, "r") as file:
+        t = float(file["time"][()])
+        r_borders = np.concatenate(([float(file["r_0"][()])], file["r_out"][:]))
+        Z = file["Z"][:].astype(np.int64)
+        A = file["A"][:].astype(np.int64)
+        number_fraction = file["composition"][:].astype(np.float64)
+        number_density = file["ndens"][:].astype(np.float64)
+        T_gas = file["temperature"][:].astype(np.float64)
+    # The mass of an atom is A atomic mass units (the binding energy is small)
+    atom_mass = A * cst.amu2g
+    mean_mass = (number_fraction * atom_mass[None, :]).sum(axis=1)
+    return dict(t=t, r_borders=r_borders, Z=Z, A=A, density=number_density * mean_mass,
+                mass_fraction=number_fraction * atom_mass[None, :] / mean_mass[:, None],
+                T_gas=T_gas)
+
+def EvenDirections(n_directions):
+    """
+    (n_directions, 3) unit vectors that are distributed evenly on the sphere
+    (a Fibonacci lattice, https://arxiv.org/abs/0912.4540).
+    """
+    index = np.arange(n_directions) + 0.5
+    cos_polar = 1.0 - 2.0 * index / n_directions
+    sin_polar = np.sqrt(1.0 - cos_polar ** 2)
+    azimuth = np.pi * (1.0 + np.sqrt(5.0)) * index
+    return np.stack((sin_polar * np.cos(azimuth), sin_polar * np.sin(azimuth), cos_polar),
+                    axis=1)
+
+def ShellCellCenters(r_borders, n_per_shell):
+    """
+    Cell centers of a Voronoi mesh for a model with spherical shells.
+
+    Each shell has n_per_shell cell centers near its middle radius, in
+    directions that are distributed evenly.  The directions are the same for
+    all shells, so the cells of one direction are a column with flat faces
+    between the shells.  The volume of each shell of the mesh is that of the
+    spherical shell.
+
+    One more layer of cell centers is outside of the last shell.  Its cells
+    fill the part of the box that the model does not fill.
+
+    Returns
+    -------
+    np.ndarray
+        ((n_shells + 1) * n_per_shell, 3) positions.  The shell is the slow
+        axis, and the layer outside of the model is last.
+    """
+    directions = EvenDirections(n_per_shell)
+    r_middle = 0.5 * (r_borders[1:] + r_borders[:-1])
+    radius = np.append(r_middle, 2.0 * r_borders[-1] - r_middle[-1])
+    # A flat face at the distance r from the origin has the radius
+    # r / cos(angle) at an angle from its column.  Without a correction, each
+    # shell of the mesh has more volume than the spherical shell by the mean
+    # of 1 / cos^3 across all directions
+    cos_to_column = (EvenDirections(100000) @ directions.T).max(axis=1)
+    radius = radius / np.mean(cos_to_column ** -3.0) ** (1.0 / 3.0)
+    return (radius[:, None, None] * directions).reshape(-1, 3)
+
+def Run(model_path, atomic_data_path, output_dir, t_end=100.0 * cst.day2s, dt_fraction=0.01,
+        n_bins=4000, nu_min=1.0e14, nu_max=2.0e16, packets_per_day=1.0e5,
+        thermal_packets_per_step=20000, line_epsilon=1.0, line_resonance=False,
+        line_resonance_tau_min=0.01, line_downbranching=False, T_min=100.0, T_max=1.0e8,
+        T_change_damp=1.0, ideal_gas=False, mesh_class="1D", n_phi=8, n_theta=4,
+        n_per_shell=48, hmc=False, tau_ddmc=5.0, tau_spatial=10.0, device=None, seed=None,
+        verbose=True):
+    """
+    Run the supernova model and write the spectrum file and the snapshot file.
+
+    Parameters
+    ----------
+    model_path, atomic_data_path : str
+    output_dir : str
+        Directory of the output files spectrum.h5 and snapshot.h5.
+    t_end : float
+        End time of the run [s].
+    dt_fraction : float
+        Each time step has the length dt_fraction * t.
+    n_bins : int
+        Number of bins of the frequency grid.
+    nu_min, nu_max : float
+        Range of the frequency grid [Hz].
+    packets_per_day : float
+        Number of packets of the radioactive decay for each day.
+    thermal_packets_per_step : int
+        Number of packets of the thermal emission of the gas for each step
+        (only with ideal_gas).
+    line_epsilon : float or "collisional"
+        Fraction of a line interaction that is absorption.
+    line_resonance : bool
+        Make each line with a Sobolev optical depth of line_resonance_tau_min
+        or more a resonance of the transport.  If False, all lines are in
+        the opacity of their frequency bin.
+    line_resonance_tau_min : float
+    line_downbranching : bool
+        Let a packet that scatters on a line leave in a different line of
+        the same upper level.  This has an effect only with line_epsilon
+        below 1.
+    T_change_damp : float
+        Fraction of the temperature change of a step that the temperature
+        operator applies.  With 1.0 and radiative equilibrium, the
+        temperature of many cells goes up and down in alternate steps at
+        late times.  The value 0.5 removes this.
+    ideal_gas : bool
+        False: the gas has the temperature of radiative equilibrium.
+        True: the gas has a heat capacity (IdealGas and ThermalEmission).
+    mesh_class : str
+        One of these names:
+
+        - "1D" for Spherical1D
+        - "2D" for Spherical2D with n_phi polar bins
+        - "3D" for Spherical3D with n_phi polar bins and n_theta azimuth bins
+        - "Voronoi" for Voronoi3D with n_per_shell cells in each shell
+    hmc : bool
+        False: the IMC operator moves all packets.
+        True: the HMC operator moves the packets.  It uses the DDMC operator
+        where the gas is opaque and the IMC operator in all other places.
+        The HMC operator needs the mesh class "1D".
+    tau_ddmc : float
+        The HMC operator puts a comoving bin of a cell in the diffusion
+        region if the optical depth of the cell in the bin is this value or
+        more.
+    tau_spatial : float
+        A packet that comes to the diffusion region from a different cell
+        goes into the region if the optical depth of the cell in the bin is
+        this value or more.  If it is less, the packet stays with the IMC
+        operator.
+    seed : int, optional
+        Seed of the random numbers.
+
+    Returns
+    -------
+    dict
+        The objects and the files of the run, with these keys:
+
+        - sim
+        - mesh
+        - spectrum_path
+        - snapshot_path
+    """
+    if seed is not None:
+        tch.manual_seed(seed)
+    model = ReadModel(model_path)
+    t_start = model["t"]
+    n_shells = model["density"].size
+
+    # Mesh with its frequency grid and its composition
+    if mesh_class == "Voronoi":
+        half_width = BOX_HALF_WIDTH * model["r_borders"][-1]
+        mesh = rp.mesh.Voronoi3D(ShellCellCenters(model["r_borders"], n_per_shell),
+                                 [[-half_width, half_width]] * 3, flow="homologous",
+                                 t=t_start, device=device)
+        # Each shell has the same state in all of its cells.  The cells outside
+        # of the model have the state of the last shell, but almost no mass
+        cell_shell = np.repeat(np.append(np.arange(n_shells), n_shells - 1), n_per_shell)
+    elif mesh_class == "3D":
+        mesh = rp.mesh.Spherical3D(model["r_borders"], np.linspace(0.0, np.pi, n_phi + 1),
+                                   np.linspace(0.0, 2.0 * np.pi, n_theta + 1),
+                                   flow="homologous", t=t_start, device=device)
+        # Each shell has the same state in all of its polar and azimuth bins
+        cell_shell = np.repeat(np.arange(n_shells), n_phi * n_theta)
+    elif mesh_class == "2D":
+        mesh = rp.mesh.Spherical2D(model["r_borders"], np.linspace(0.0, np.pi, n_phi + 1),
+                                   flow="homologous", t=t_start, device=device)
+        # Each shell has the same state in all of its polar bins
+        cell_shell = np.repeat(np.arange(n_shells), n_phi)
+    else:
+        mesh = rp.mesh.Spherical1D(model["r_borders"], flow="homologous", t=t_start,
+                                   device=device)
+        cell_shell = np.arange(n_shells)
+    spectrum = rp.SpectrumGrid(nu_min=nu_min, nu_max=nu_max, n_bins=n_bins, spacing="log")
+    composition = rp.Composition(Z=model["Z"], A=model["A"])
+    mesh.AttachSpectrum(spectrum)
+    mesh.AttachComposition(composition)
+    mesh.Require([rp.fields.DENSITY, rp.fields.T_GAS])
+    density = model["density"][cell_shell]
+    if mesh_class == "Voronoi":
+        density[-n_per_shell:] *= OUTSIDE_DENSITY_RATIO
+    mesh.gas.density = density
+    mesh.gas.mass_fraction = model["mass_fraction"][cell_shell]
+    mesh.gas.T_gas = model["T_gas"][cell_shell]
+
+    # Operators
+    atomic_data = rp.atomic.LoadAtomicData(atomic_data_path, composition, device=mesh.device)
+    lte = rp.atomic.LTE(atomic_data)
+    opacity = rp.opacity.TotalOpacity([
+        rp.opacity.BoundBound_Sobolev(atomic_data, line_epsilon=line_epsilon),
+        rp.opacity.BoundFree(atomic_data),
+        rp.opacity.FreeFree(),
+        rp.opacity.ElectronScattering()])
+    gamma_opacity = rp.opacity.GammaRay()
+    decay = rp.emission.DecayEnergy()
+    decay_composition = rp.emission.DecayComposition()
+    # The energy of the leptons is a few percent of the decay energy
+    packets_per_second = packets_per_day / cst.day2s
+    n_packets = {"decay_gamma": rp.transport.PacketRate(0.97 * packets_per_second),
+                 "decay_lepton": rp.transport.PacketRate(0.03 * packets_per_second)}
+    if ideal_gas:
+        find_T = rp.state.IdealGas(lte, opacity, atomic_data, T_min=T_min, T_max=T_max,
+                                   T_change_damp=T_change_damp)
+        thermal_emission = rp.emission.ThermalEmission()
+        n_packets["gas_thermal"] = int(thermal_packets_per_step)
+    else:
+        find_T = rp.state.RadiativeEquilibrium(ions_and_levels=lte, opacity=opacity,
+                                               T_min=T_min, T_max=T_max,
+                                               T_change_damp=T_change_damp)
+    imc = rp.transport.IMC(n_packets=n_packets, max_substeps=1000000, compact_every=16,
+                           line_resonance=line_resonance,
+                           line_resonance_tau_min=line_resonance_tau_min,
+                           line_downbranching=line_downbranching)
+    if hmc:
+        transport = rp.transport.HMC(imc, rp.transport.DDMC(), tau_ddmc=tau_ddmc,
+                                     tau_spatial=tau_spatial)
+    else:
+        transport = imc
+
+    sim = rp.Sim(mesh)
+    sim.Attach("observer", rp.transport.Observer(spectrum, time_binning="log", t_min=t_start,
+                                                 t_max=t_end, dt_fraction=0.05))
+    os.makedirs(output_dir, exist_ok=True)
+    snapshot = rp.output.Snapshot(os.path.join(output_dir, "snapshot.h5"))
+
+    # The model file has the composition at the time of the explosion
+    decay_composition(mesh, t_start)
+    if not ideal_gas:
+        lte(mesh)
+        opacity(mesh)
+        gamma_opacity(mesh)
+
+    step = 0
+    while mesh.t < t_end * (1.0 - 1e-12):
+        dt = min(dt_fraction * mesh.t, t_end - mesh.t)
+        if ideal_gas:
+            # The energy balance of the last step gives the temperature, and
+            # the length of this step gives the Fleck factor
+            find_T(mesh, dt)
+            gamma_opacity(mesh)
+            thermal_emission(mesh, dt)
+        snapshot(mesh)
+        decay(mesh, dt)
+        transport(sim, dt)
+        decay_composition(mesh, dt)
+        mesh.Advance(dt)
+        if not ideal_gas:
+            find_T(mesh)
+            opacity(mesh)
+            gamma_opacity(mesh)
+        step += 1
+        if verbose and (step % 20 == 0 or mesh.t >= t_end * (1.0 - 1e-12)):
+            print(f"step {step:4d}  t = {mesh.t / cst.day2s:7.2f} d  "
+                  f"packets = {sim.packets.n:9d}  escaped = {sim.observer.n_escaped:10d}  "
+                  f"T_gas = {float(mesh.gas.T_gas.min()):9.1f} to "
+                  f"{float(mesh.gas.T_gas.max()):9.1f} K", flush=True)
+    if ideal_gas:
+        find_T(mesh, 0.0)
+    snapshot(mesh)
+    spectrum_path = rp.output.WriteSpectrum(sim.observer,
+                                            os.path.join(output_dir, "spectrum.h5"))
+    return dict(sim=sim, mesh=mesh, spectrum_path=spectrum_path, snapshot_path=snapshot.path)
