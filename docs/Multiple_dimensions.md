@@ -135,7 +135,7 @@ If your model isn't symmetric about an axis, you need a 3D mesh.  RadPy has two:
 
 The Voronoi mesh lets you put your cells where you need them.  A spherical mesh has the same angles in every shell, so its cells get tiny near the center and the poles whether you need them there or not.  With a Voronoi mesh, you can use small cells where the density (or some other quantity) changes quickly and large ones everywhere else.  You choose the points yourself, so this part is up to you.
 
-Here's the same supernova in 3D with 24,000 Voronoi cells.  The left half is the density and the right half is the gas temperature, both in a slice through the center:
+Here's the same supernova in 3D with 24,000 Voronoi cells.  The left half is the density and the right half gas temperature, both on the X-Z plane:
 
 ![Density and gas temperature in a slice through the 3D Voronoi model at 19.8 days after the explosion](assets/images/snia_3d_voronoi.svg)
 
