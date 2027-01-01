@@ -107,7 +107,9 @@ find_T = rp.state.RadiativeEquilibrium(
 packets_per_second = packets_per_day / cst.day2s
 imc = rp.transport.IMC(n_packets={
     "decay_gamma": rp.transport.PacketRate(0.97 * packets_per_second),
-    "decay_lepton": rp.transport.PacketRate(0.03 * packets_per_second)})
+    "decay_lepton": rp.transport.PacketRate(0.03 * packets_per_second)},
+    compact_every=16 # Drop finished packets from the kernel more often (faster here)
+    )
 
 # The sim object holds all the data that doesn't have a cell index, like
 # Monte Carlo packets and the observer:
@@ -122,10 +124,6 @@ snapshot = rp.output.Snapshot(os.path.join(output_dir, "snapshot.h5"))
 
 # Now that we've defined the mesh we're doing our operations on, alongside all
 # the operators we will use, we can define the logic loop.
-
-# Our initial model carries the composition at the time of explosion, so we
-# decay it to our start time
-decay_composition(mesh, t_start)
 
 # Solve for the state:
 lte(mesh)

@@ -79,10 +79,6 @@ mesh.gas.T_gas = T_gas_start
 # Get our atomic data
 atomic_data = rp.atomic.LoadAtomicData(atomic_data_path, composition)
 
-# NLTE: We want our state solving operator to be NLTE.  It solves the rate
-# equations of the atomic levels with the processes in this list.  To add more
-# physics, add a process, for example rp.atomic.NonthermalRates() for the
-# ionization by the fast electrons from radioactivity
 # For this example, we want the NLTE state solving operator.  We'll include
 # collisional, radiative, and nonthermal (radioactivity) rates:
 nlte = rp.atomic.NLTE(atomic_data, processes=[
@@ -123,6 +119,7 @@ packets_per_second = packets_per_day / cst.day2s
 imc = rp.transport.IMC(n_packets={
     "decay_gamma": rp.transport.PacketRate(0.97 * packets_per_second),
     "decay_lepton": rp.transport.PacketRate(0.03 * packets_per_second)},
+    compact_every=16, # Drop finished packets from the kernel more often (faster here)
     line_resonance=True, # Treat strong lines as exact Sobolev resonances
     line_J_blue=True,    # Get the radiation that arrives at the line (radiative rates need this)
     line_downbranching=True # packets can leave at the frequency of another transition from the upper level
@@ -142,9 +139,9 @@ snapshot = rp.output.Snapshot(os.path.join(output_dir, "snapshot.h5"))
 # Now that we've defined the mesh we're doing our operations on, alongside all
 # the operators we will use, we can define the logic loop.
 
-# Our initial model carries the composition at the time of explosion, so we
-# decay it to our start time
-decay_composition(mesh, t_start)
+# Our initial model carries the composition at our start time, so we can use it as
+# it is.  If yours has the composition at the time of explosion, decay it to the
+# start time here with decay_composition(mesh, t_start)
 
 # Solve for the state:
 # NLTE: We have no radiation field before the first transport step, so we start
