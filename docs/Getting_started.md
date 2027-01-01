@@ -41,7 +41,7 @@ mesh.SetBorder("r_outer", "reflect")
 mesh.AttachSpectrum(rp.SpectrumGrid(nu_min=1.0e13, nu_max=1.0e16, n_bins=n_bins))
 ```
 
-This gives the mesh 60 frequency bins from 10¹³ to 10¹⁶ Hz, with logarithmic spacing by default.  Every field that depends on frequency now uses this grid, so the opacity, for example, has one value for each cell and bin.  Make sure that your grid covers the light you start with and the light you expect to end with.  Ours holds more than 99.99% of the energy in a Planck function at 10,000 K, so we're safe.
+This gives the mesh 60 frequency bins from $$10^{13}$$ to $$10^{16}\,Hz$$, with logarithmic spacing by default.  Every field that depends on frequency now uses this grid, so the opacity, for example, has one value for each cell and bin.  Make sure that your grid covers the light you start with and the light you expect to end with.  Ours holds more than 99.99% of the energy in a Planck function at $$10,000\,K$$, so we're safe.
 
 ## 4. Put the gas on the mesh
 
@@ -63,7 +63,7 @@ imc = rp.transport.IMC(n_packets={"initial": n_packets})
 
 These lines save the settings of each operator.  No physics happens until we call them.
 
-- `opacity` adds together a list of opacities.  Our list has one entry, a gray absorption opacity of 5 cm² g⁻¹.  With a density of 1 g cm⁻³ and a radius of 1 cm, the optical depth from the center to the surface is 5.
+- `opacity` adds together a list of opacities.  Our list has one entry, a gray absorption opacity of $$5\,cm^{2}\,g^{-1}$$.  With a density of $$1\,g\,cm^{-3}$$ and a radius of $$1\,cm$$, the optical depth from the center to the surface is 5.
 - `find_T` finds the temperature where each cell emits as much energy as it absorbs (radiative equilibrium).  In a run with atomic data, you'd also give it an operator for the ion and level populations.
 - `imc` moves the radiation with Implicit Monte Carlo (IMC), where each packet carries a small part of the energy.  `n_packets` sets how many packets each source gets, so its keys have to match the names of your sources.  We'll make the `"initial"` source next.
 
@@ -78,8 +78,8 @@ mesh.source.initial_spectrum[:, 5 * n_bins // 6] = 1.0
 
 A source tells the transport how much energy each cell emits in the next step and at which frequencies.  `mesh.DefineSource` makes two fields with the source's name in them and we fill in both:
 
-- `initial_energy` is the energy that each cell emits.  Radiation at a temperature T has an energy density of aT⁴, so we use this to give every cell the right amount of energy for 10,000 K.  This is how we know where the run should end up.
-- `initial_spectrum` is the relative energy in each frequency bin.  We put everything into bin 50, which is at ~3.3 × 10¹⁵ Hz (~900 Å).  A Planck function at 10,000 K peaks near 6 × 10¹⁴ Hz, so the gas has some work to do.
+- `initial_energy` is the energy that each cell emits.  Radiation at a temperature T has an energy density of aT$$^{4}$$, so we use this to give every cell the right amount of energy for $$10,000\,K$$.  This is how we know where the run should end up.
+- `initial_spectrum` is the relative energy in each frequency bin.  We put everything into bin 50, which is at ~$$3.3 \times 10^{15}\,Hz$$ (~$$900\,\AA$$).  A Planck function at $$10,000\,K$$ peaks near $$6 \times 10^{14}\,Hz$$, so the gas has some work to do.
 
 `emission_time="start"` releases all of the energy at the start of the step, as if the light was already there.  The default is `"uniform"`, which spreads the energy across the step and makes more sense for something like radioactive decay.  The transport sets a source's energy back to zero after emitting it, so this source emits once.  The same 600,000 packets then bounce around for the rest of the run.  You usually won't need to do this by hand, since the operators in `rp.emission` define their own sources.  If you want a run to start with a Planck spectrum, `rp.emission.InitialRadiation` does it for you.  We skipped it because we want to start with the wrong (read: non-steady-state) spectrum.
 
@@ -101,7 +101,7 @@ for step in range(n_steps):
 
 The sim holds our packets, so the transport takes `sim` while everything else takes `mesh`.  We call `opacity` once before the loop since the packets need an opacity in the first step.  Our time step is the time that light takes to cross the sphere.  A packet covers 10 mean free paths in that time, so the gas absorbs nearly every packet at least once in each step.
 
-Why do we call `opacity` again if a gray opacity never changes?  `TotalOpacity` also writes the emissivity, which depends on the temperature.  Without that last call, the gas would find its new temperature and then keep emitting as if it were still at 3,000 K.  RadPy won't stop you from doing this, so keep it in mind when you write your own loops.
+Why do we call `opacity` again if a gray opacity never changes?  `TotalOpacity` also writes the emissivity, which depends on the temperature.  Without that last call, the gas would find its new temperature and then keep emitting as if it were still at $$3,000\,K$$.  RadPy won't stop you from doing this, so keep it in mind when you write your own loops.
 
 ## 8. Read the output
 
@@ -120,9 +120,9 @@ step 7: T_gas = 9995.9 to 10026.3 K
 step 8: T_gas = 9991.3 to 10007.7 K
 ```
 
-Your numbers will be a little different since the packets are random.  Every cell stays within ~1% of 10,000 K and the scatter is Monte Carlo noise.  The innermost cell is usually the worst, since it has 0.1% of the volume and therefore ~600 of our 600,000 packets.
+Your numbers will be a little different since the packets are random.  Every cell stays within ~1% of $$10,000\,K$$ and the scatter is Monte Carlo noise.  The innermost cell is usually the worst, since it has 0.1% of the volume and therefore ~600 of our 600,000 packets.
 
-The gas reaches 10,000 K in a single step, which looks suspiciously fast.  Is the run already finished?  Not yet.  With a gray opacity, the gas temperature depends on the total energy of the radiation, whatever its frequency.  We set that total ourselves, so `find_T` has the right answer immediately.  The spectrum takes longer.  During the first step, the gas is still emitting at 3,000 K, so the radiation ends up with a peak near 1.7 × 10¹⁴ Hz.  The gas emits at 10,000 K from the second step onward, and the spectrum settles into the right shape a few steps later.  This has an important consequence for your own runs, since one quantity that's stopped changing doesn't mean that the rest have.
+The gas reaches $$10,000\,K$$ in a single step, which looks suspiciously fast.  Is the run already finished?  Not yet.  With a gray opacity, the gas temperature depends on the total energy of the radiation, whatever its frequency.  We set that total ourselves, so `find_T` has the right answer immediately.  The spectrum takes longer.  During the first step, the gas is still emitting at $$3,000\,K$$, so the radiation ends up with a peak near $$1.7 \times 10^{14}\,Hz$$.  The gas emits at $$10,000\,K$$ from the second step onward, and the spectrum settles into the right shape a few steps later.  This has an important consequence for your own runs, since one quantity that's stopped changing doesn't mean that the rest have.
 
 ### The spectrum
 
@@ -155,7 +155,7 @@ figure.savefig("static_sphere.pdf")
 
 ![Mean intensity of the sphere after eight steps, on top of the Planck function at 10,000 K](assets/images/static_sphere.svg)
 
-The points follow the Planck function, and the spike that we started with at 3.3 × 10¹⁵ Hz is gone.  You can see some scatter at the lowest frequencies, since few packets end up in those bins.
+The points follow the Planck function, and the spike that we started with at $$3.3 \times 10^{15}\,Hz$$ is gone.  You can see some scatter at the lowest frequencies, since few packets end up in those bins.
 
 ### Everything else
 

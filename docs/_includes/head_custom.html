@@ -1,0 +1,43 @@
+<script>
+/* Kramdown writes inline math ($$...$$) as \(...\). This script changes simple TeX
+   to HTML, so that the math uses the font of the theme.
+   Use only block comments: the theme removes all line breaks from the page. */
+const texSymbols = {
+  odot: "☉", alpha: "α", beta: "β", gamma: "γ", lambda: "λ", mu: "μ", nu: "ν",
+  tau: "τ", kappa: "κ", rho: "ρ", sigma: "σ", chi: "χ", eta: "η", Delta: "Δ",
+  times: "×", sim: "~", approx: "≈", pm: "±", le: "≤", ge: "≥", to: "→",
+  cdot: "·", AA: "Å", ",": "\u202f", "%": "%", " ": " ",
+};
+
+function escapeHtml(text) {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+}
+
+function texToHtml(tex) {
+  return escapeHtml(tex)
+    .replace(/\\(?:mathrm|text)\{([^{}]*)\}/g, "$1")
+    .replace(/\\([A-Za-z]+|.)/g, (command, name) => texSymbols[name] ?? command)
+    .replace(/-/g, "−")
+    .replace(/\^(?:\{([^{}]*)\}|(.))/g, (_, group, single) => `<sup>${group ?? single}</sup>`)
+    .replace(/_(?:\{([^{}]*)\}|(.))/g, (_, group, single) => `<sub>${group ?? single}</sub>`);
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const mathTextNodes = [];
+  while (walker.nextNode()) {
+    const textNode = walker.currentNode;
+    if (textNode.data.includes("\\(") && !textNode.parentElement.closest("pre, code, script"))
+      mathTextNodes.push(textNode);
+  }
+  for (const textNode of mathTextNodes) {
+    /* The split puts the TeX sources at the odd positions. */
+    const textAndTexParts = textNode.data.split(/\\\((.*?)\\\)/);
+    const template = document.createElement("template");
+    template.innerHTML = textAndTexParts
+      .map((part, i) => (i % 2 ? texToHtml(part) : escapeHtml(part)))
+      .join("");
+    textNode.replaceWith(template.content);
+  }
+});
+</script>

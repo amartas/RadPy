@@ -7,9 +7,9 @@ nav_order: 1
 
 # SN Ia
 
-Let's model a Type Ia supernova (SN Ia) from 2 to 100 days after the explosion and look at its spectra.  The ejecta are in homologous expansion, so each layer has a constant velocity and r = vt.  The light comes from the radioactive decay of ⁵⁶Ni -> ⁵⁶Co -> ⁵⁶Fe, which makes gamma rays that heat the gas.  If this is your first RadPy script, start with [Getting started](Getting_started.html), since we'll move faster through the basics here.
+Let's model a Type Ia supernova (SN Ia) from 2 to $$100\,days$$ after the explosion and look at its spectra.  The ejecta are in homologous expansion, so each layer has a constant velocity and r = vt.  The light comes from the radioactive decay of $$^{56}$$Ni -> $$^{56}$$Co -> $$^{56}$$Fe, which makes gamma rays that heat the gas.  If this is your first RadPy script, start with [Getting started](Getting_started.html), since we'll move faster through the basics here.
 
-Our model is based upon the toy01 model of [Blondin et al. 2022](https://www.aanda.org/10.1051/0004-6361/202244134).  It has silicon, sulfur, and calcium out to ~40,000 km/s, with the ⁵⁶Ni in the center.  The full script is `examples/SN_Ia/run.py`, and it takes ~30 s on an RTX 5090.
+Our model is based upon the toy01 model of [Blondin et al. 2022](https://www.aanda.org/10.1051/0004-6361/202244134).  It has silicon, sulfur, and calcium out to ~$$40,000\,km/s$$, with the $$^{56}$$Ni in the center.  The full script is `examples/SN_Ia/run.py`, and it takes ~$$30\,s$$ on an RTX 5090.
 
 ## 1. Load the model
 
@@ -70,7 +70,7 @@ There are two changes from the static sphere:
 - *The mesh moves.*  `flow="homologous"` tells the mesh to expand, so it needs the time of your model because v = r/t.
 - *The gas has a composition.*  `rp.Composition` is a table of isotopes, and attaching it makes the `mass_fraction` field for you.  Each column of that field is one isotope, in the same order as `Z` and `A`.
 
-Our 4,000 bins are each ~400 km/s wide.  Lines in SN Ia spectra are thousands of km/s wide, so this is enough for now.
+Our 4,000 bins are each ~$$400\,km/s$$ wide.  Lines in SN Ia spectra are thousands of km/s wide, so this is enough for now.
 
 ## 3. Build the operators
 
@@ -100,7 +100,7 @@ imc = rp.transport.IMC(n_packets={
 
 - `lte` finds the electron density, ion fractions, and level populations in local thermodynamic equilibrium (LTE).  The loader reads the elements in your composition and skips the rest.
 - `opacity` adds lines, photoionization, free-free absorption, and electron scattering.  `line_epsilon=1.0` means that every interaction with a line is an absorption.  Gamma rays have their own opacity, so they get their own operator.
-- `decay_energy` finds the energy from radioactive decay in each step, and `decay_composition` turns the ⁵⁶Ni into ⁵⁶Co and ⁵⁶Fe.
+- `decay_energy` finds the energy from radioactive decay in each step, and `decay_composition` turns the $$^{56}$$Ni into $$^{56}$$Co and $$^{56}$$Fe.
 - `find_T` needs both `lte` and `opacity`.  The gas expands in each step, so it updates these two before it looks for the new temperature, and then it calls `lte` again at that temperature.
 - `imc` takes a `PacketRate` for each source instead of a fixed number.  Our time steps get longer as the run goes on, so a fixed number would give us fewer packets per day at late times.  `decay_energy` makes the two sources, `"decay_gamma"` for gamma rays and `"decay_lepton"` for the energy in positrons and electrons.  Gamma rays carry most of the energy, so they get most of the packets.
 
@@ -160,10 +160,10 @@ The loop is the one from the static sphere with radioactivity added.  The order 
 | --- | --- | --- |
 | `time`, `time_edges` | (n_t), (n_t + 1) | Time bins [s] |
 | `nu`, `nu_edges` | (n_nu), (n_nu + 1) | Frequency bins [Hz] |
-| `Lnu` | (n_t, n_nu) | Luminosity [erg s⁻¹ Hz⁻¹] |
+| `Lnu` | (n_t, n_nu) | Luminosity [erg s$$^{-1}$$ Hz$$^{-1}$$] |
 | `Lnu_angular` | (n_t, n_phi, n_theta, n_nu) | The same, for each viewing direction |
 
-Our model is 1D and looks the same from every direction, so we use `Lnu`.  Each row is the spectrum at one time.  Most SN Ia spectra are plotted versus wavelength, so we convert with L_λ = L_ν ν²/c:
+Our model is 1D and looks the same from every direction, so we use `Lnu`.  Each row is the spectrum at one time.  Most SN Ia spectra are plotted versus wavelength, so we convert with $$L_\lambda = L_\nu \nu^{2}/c$$:
 
 ```python
 import matplotlib.pyplot as plt
@@ -192,9 +192,9 @@ You should get something like this:
 
 ![Spectra of the SN Ia model at 13, 20, and 35 days after the explosion](assets/images/snia_spectra.svg)
 
-The first panel is close to peak brightness, and it has the features that you'd look for in a real SN Ia.  The dip near 6100 Å is Si II λ6355, which is blueshifted since the gas in front of the supernova is moving toward us.  The wide dips near 3500 and 7700 Å are the Ca II H&K lines and the Ca II infrared triplet.  These are blueshifted much more than the silicon, since calcium is opaque all the way to the outer edge of our model.  By 35 days, the ejecta are cooler and thinner, and the spectrum breaks up into separate peaks.
+The first panel is close to peak brightness, and it has the features that you'd look for in a real SN Ia.  The dip near $$6100\,\AA$$ is Si II λ6355, which is blueshifted since the gas in front of the supernova is moving toward us.  The wide dips near 3500 and $$7700\,\AA$$ are the Ca II H&K lines and the Ca II infrared triplet.  These are blueshifted much more than the silicon, since calcium is opaque all the way to the outer edge of our model.  By $$35\,days$$, the ejecta are cooler and thinner, and the spectrum breaks up into separate peaks.
 
-The small, jagged wiggles are Monte Carlo noise.  They get smaller if you raise `packets_per_day`.  Be careful with the first ~5 days, since very little light has escaped by then and those spectra are mostly noise.
+The small, jagged wiggles are Monte Carlo noise.  They get smaller if you raise `packets_per_day`.  Be careful with the first ~$$5\,days$$, since very little light has escaped by then and those spectra are mostly noise.
 
 As a sanity check, add up each spectrum to get the light curve:
 
@@ -202,7 +202,7 @@ As a sanity check, add up each spectrum to get the light curve:
 luminosity = (data["Lnu"] * np.diff(data["nu_edges"])).sum(axis=1) # [erg/s]
 ```
 
-It should peak at ~2.9 × 10⁴² erg s⁻¹ around 12-13 days.
+It should peak at ~$$2.9 \times 10^{42}\,erg\,s^{-1}$$ around 12-$$13\,days$$.
 
 ## 7. Switch to NLTE
 
